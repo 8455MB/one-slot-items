@@ -1,0 +1,34 @@
+[package]
+name = "one-slot-items"
+version = "0.1.0"
+authors = ["8455MB"]
+edition = "2018"
+license = "LicenseRef-All-Rights-Reserved"
+publish = false
+
+[package.metadata.skyline]
+titleid = "01006A800016E000"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+skyline = "0.6"
+arcropolis-api = { git = "https://github.com/Raytwo/arcropolis_api" }
+walkdir = "2.3"
+
+[dependencies.smash]
+git = "https://github.com/blu-dev/smash-rs.git"
+
+[target.'cfg(all(target_arch = "aarch64", target_os = "horizon"))'.dependencies]
+zerocopy = "=0.7.34"
+
+[features]
+fighter-diag = []
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+lto = true
