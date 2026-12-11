@@ -1,5 +1,10 @@
 ## ONE-SLOT-ITEMS
 
+[![Release](https://img.shields.io/github/v/release/8455MB/one-slot-items?include_prereleases&style=flat-square&color=blue)](https://github.com/8455MB/one-slot-items/releases)
+[![Downloads](https://img.shields.io/github/downloads/8455MB/one-slot-items/total?style=flat-square&color=brightgreen)](https://github.com/8455MB/one-slot-items/releases)
+[![Buy Me a Coffee](https://img.shields.io/badge/support-Buy%20Me%20a%20Coffee-ffdd00?style=flat-square&logo=buy-me-a-coffee&logoColor=black)](https://www.buymeacoffee.com/8455mb)
+---
+
 A [Skyline](https://github.com/skyline-dev/skyline) plugin for **Super Smash Bros. Ultimate (v13.0.5)** and **ARCropolis** that enables **per-costume (`c00`–`c07`) item mods**, allowing different costume slots of a fighter to load different custom item models and textures without replacing vanilla items on every slot.
 
 ---
