@@ -67,7 +67,7 @@ sd:/ultimate/one-slot-items/item_config.txt
 #### Format
 
 ```ini
-# <fighter>|<slot>|<item_name>|<item_mod_folder>[|<skin_mod_folder>]
+# <fighter,slot,item_name,item_mod_folder,skin_mod_folder>
 ```
 
 - **`fighter`**: Fighter codename (e.g. `link`, `koopajr`, `rockman`, `diddy`, `krool`, `pacman`) or common alias (`bowserjr`, `megaman`, `diddykong`, `kingkrool`).
