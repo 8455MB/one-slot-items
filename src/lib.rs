@@ -1,25 +1,15 @@
-//! ============================================================================
-//! ONE-SLOT-ITEMS — Skyline Plugin for Super Smash Bros. Ultimate
-//!
-//! Config:    sd:/ultimate/one-slot-items/item_config.txt
-//!            Format: item_key,item_mod_folder,slot[,fighter[,skin_mod_folder]]
-//! Log:       sd:/ultimate/one-slot-items/debug.log  (prefix [OI], reset per boot)
-//!
-//! Copyright (c) 2026 <8455MB>. All Rights Reserved.
-//! ============================================================================
+// Copyright (c) 2026 <8455MB>. All Rights Reserved.
 
 #![feature(proc_macro_hygiene)]
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::convert::TryFrom;
 use std::fs;
-use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::io::Read;
+use std::path::PathBuf;
 
-use walkdir::WalkDir;
+#[cfg(feature = "debug-log")]
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use arcropolis_api::*;
 use smash::app::fighter;
@@ -27,266 +17,985 @@ use smash::app::{
     BattleObjectModuleAccessor, FighterManager, WorkId, WorkKind, WorkType,
 };
 
-const OI_DIR: &str = "sd:/ultimate/one-slot-items";
-const CONFIG_PATH: &str = "sd:/ultimate/one-slot-items/item_config.txt";
-const LOG_PATH: &str = "sd:/ultimate/one-slot-items/debug.log";
-const MODS_ROOT: &str = "sd:/ultimate/mods/";
-const ARCROPOLIS_ROOT: &str = "sd:/ultimate/arcropolis/";
+pub(crate) const MODS_ROOT: &str = "sd:/ultimate/mods/";
+pub(crate) const ARCROPOLIS_ROOT: &str = "sd:/ultimate/arcropolis/";
+pub(crate) const CONFIG_PATH: &str = "sd:/ultimate/one-slot-items/item_config.txt";
 
-fn reset_log() {
+#[cfg(feature = "debug-log")]
+const OI_DIR: &str = "sd:/ultimate/one-slot-items";
+#[cfg(feature = "debug-log")]
+const LOG_PATH: &str = "sd:/ultimate/one-slot-items/debug.log";
+
+#[cfg(feature = "debug-log")]
+pub(crate) fn reset_log() {
     let _ = fs::create_dir_all(OI_DIR);
     let _ = fs::remove_file(LOG_PATH);
 }
 
-fn oi_log(msg: &str) {
-    println!("[OI] {}", msg);
-    if let Ok(mut f) = std::fs::OpenOptions::new()
+#[cfg(feature = "debug-log")]
+pub(crate) fn write_log(args: std::fmt::Arguments<'_>) {
+    use std::io::Write;
+    println!("[OI] {}", args);
+    if let Ok(mut f) = fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(LOG_PATH)
     {
-        let _ = writeln!(f, "[OI] {}", msg);
+        let _ = writeln!(f, "[OI] {}", args);
     }
 }
+
+#[cfg(feature = "debug-log")]
+macro_rules! oi_log {
+    ($($arg:tt)*) => {
+        crate::write_log(format_args!($($arg)*))
+    };
+}
+
+#[cfg(not(feature = "debug-log"))]
+macro_rules! oi_log {
+    ($($arg:tt)*) => {
+        ()
+    };
+}
+
+// ============================================================================
+// Fighter catalog & precomputed probe hashes
+// ============================================================================
+
+mod fighters {
+    use arcropolis_api::{hash40, Hash40};
+
+    pub(crate) const MAX_FIGHTER_KINDS: usize = 128;
+
+    #[derive(Copy, Clone, Eq, PartialEq)]
+    pub(crate) struct FighterSpec {
+        pub codename: &'static str,
+        pub ui_codename: Option<&'static str>,
+        pub kind: i32,
+    }
+
+    const fn fspec(codename: &'static str, kind: i32) -> FighterSpec {
+        FighterSpec {
+            codename,
+            ui_codename: None,
+            kind,
+        }
+    }
+
+    const fn fspec_ui(codename: &'static str, ui_codename: &'static str, kind: i32) -> FighterSpec {
+        FighterSpec {
+            codename,
+            ui_codename: Some(ui_codename),
+            kind,
+        }
+    }
+
+    pub(crate) static FIGHTERS: &[FighterSpec] = &[
+        fspec("mario", 0x00),
+        fspec("donkey", 0x01),
+        fspec("link", 0x02),
+        fspec("samus", 0x03),
+        fspec("samusd", 0x04),
+        fspec("yoshi", 0x05),
+        fspec("kirby", 0x06),
+        fspec("fox", 0x07),
+        fspec("pikachu", 0x08),
+        fspec("luigi", 0x09),
+        fspec("ness", 0x0A),
+        fspec("captain", 0x0B),
+        fspec("purin", 0x0C),
+        fspec("peach", 0x0D),
+        fspec("daisy", 0x0E),
+        fspec("koopa", 0x0F),
+        fspec("sheik", 0x10),
+        fspec("zelda", 0x11),
+        fspec("mariod", 0x12),
+        fspec("pichu", 0x13),
+        fspec("falco", 0x14),
+        fspec("marth", 0x15),
+        fspec("lucina", 0x16),
+        fspec("younglink", 0x17),
+        fspec("ganon", 0x18),
+        fspec("mewtwo", 0x19),
+        fspec("roy", 0x1A),
+        fspec("chrom", 0x1B),
+        fspec("gamewatch", 0x1C),
+        fspec("metaknight", 0x1D),
+        fspec("pit", 0x1E),
+        fspec("pitb", 0x1F),
+        fspec("szerosuit", 0x20),
+        fspec("wario", 0x21),
+        fspec("snake", 0x22),
+        fspec("ike", 0x23),
+        fspec_ui("pzenigame", "ptrainer", 0x24),
+        fspec_ui("pfushigisou", "ptrainer", 0x25),
+        fspec_ui("plizardon", "ptrainer", 0x26),
+        fspec("diddy", 0x27),
+        fspec("lucas", 0x28),
+        fspec("sonic", 0x29),
+        fspec("dedede", 0x2A),
+        fspec("pikmin", 0x2B),
+        fspec("lucario", 0x2C),
+        fspec("robot", 0x2D),
+        fspec("toonlink", 0x2E),
+        fspec("wolf", 0x2F),
+        fspec("murabito", 0x30),
+        fspec("rockman", 0x31),
+        fspec("wiifit", 0x32),
+        fspec("rosetta", 0x33),
+        fspec("littlemac", 0x34),
+        fspec("gekkouga", 0x35),
+        fspec("palutena", 0x36),
+        fspec("pacman", 0x37),
+        fspec("reflet", 0x38),
+        fspec("shulk", 0x39),
+        fspec("koopajr", 0x3A),
+        fspec("duckhunt", 0x3B),
+        fspec("ryu", 0x3C),
+        fspec("ken", 0x3D),
+        fspec("cloud", 0x3E),
+        fspec("kamui", 0x3F),
+        fspec("bayonetta", 0x40),
+        fspec("inkling", 0x41),
+        fspec("ridley", 0x42),
+        fspec("simon", 0x43),
+        fspec("richter", 0x44),
+        fspec("krool", 0x45),
+        fspec("shizue", 0x46),
+        fspec("gaogaen", 0x47),
+        fspec("miifighter", 0x48),
+        fspec("miiswordsman", 0x49),
+        fspec("miigunner", 0x4A),
+        fspec_ui("popo", "ice_climber", 0x4B),
+        fspec_ui("nana", "ice_climber", 0x4C),
+        fspec("packun", 0x51),
+        fspec("jack", 0x52),
+        fspec("brave", 0x53),
+        fspec("buddy", 0x54),
+        fspec("dolly", 0x55),
+        fspec("master", 0x56),
+        fspec("tantan", 0x57),
+        fspec("pickel", 0x58),
+        fspec("edge", 0x59),
+        fspec_ui("eflame", "element", 0x5A),
+        fspec_ui("elight", "element", 0x5B),
+        fspec("demon", 0x5C),
+        fspec("trail", 0x5D),
+    ];
+
+    pub(crate) struct ProbeHashes {
+        pub body: [[Hash40; 3]; 8],
+        pub chara3: [Hash40; 8],
+        pub chara3_alt: Option<[Hash40; 8]>,
+        pub chara4: [Hash40; 8],
+        pub chara4_alt: Option<[Hash40; 8]>,
+    }
+
+    fn make_body_hashes(codename: &str, slot: u8) -> [Hash40; 3] {
+        [
+            hash40(&format!("fighter/{}/model/body/c{:02}/model.numdlb", codename, slot)),
+            hash40(&format!("fighter/{}/model/body/c{:02}/model.numatb", codename, slot)),
+            hash40(&format!("fighter/{}/model/body/c{:02}/model.nusktb", codename, slot)),
+        ]
+    }
+
+    fn make_ui_hashes(prefix: &str, codename: &str) -> [Hash40; 8] {
+        [
+            hash40(&format!("ui/replace/chara/{}/{}_{}_00.bntx", prefix, prefix, codename)),
+            hash40(&format!("ui/replace/chara/{}/{}_{}_01.bntx", prefix, prefix, codename)),
+            hash40(&format!("ui/replace/chara/{}/{}_{}_02.bntx", prefix, prefix, codename)),
+            hash40(&format!("ui/replace/chara/{}/{}_{}_03.bntx", prefix, prefix, codename)),
+            hash40(&format!("ui/replace/chara/{}/{}_{}_04.bntx", prefix, prefix, codename)),
+            hash40(&format!("ui/replace/chara/{}/{}_{}_05.bntx", prefix, prefix, codename)),
+            hash40(&format!("ui/replace/chara/{}/{}_{}_06.bntx", prefix, prefix, codename)),
+            hash40(&format!("ui/replace/chara/{}/{}_{}_07.bntx", prefix, prefix, codename)),
+        ]
+    }
+
+    pub(crate) fn build_probe_hashes(spec: FighterSpec) -> ProbeHashes {
+        ProbeHashes {
+            body: [
+                make_body_hashes(spec.codename, 0),
+                make_body_hashes(spec.codename, 1),
+                make_body_hashes(spec.codename, 2),
+                make_body_hashes(spec.codename, 3),
+                make_body_hashes(spec.codename, 4),
+                make_body_hashes(spec.codename, 5),
+                make_body_hashes(spec.codename, 6),
+                make_body_hashes(spec.codename, 7),
+            ],
+            chara3: make_ui_hashes("chara_3", spec.codename),
+            chara3_alt: spec.ui_codename.map(|alt| make_ui_hashes("chara_3", alt)),
+            chara4: make_ui_hashes("chara_4", spec.codename),
+            chara4_alt: spec.ui_codename.map(|alt| make_ui_hashes("chara_4", alt)),
+        }
+    }
+
+    fn normalize_fighter_alias(name: &str) -> String {
+        let clean: String = name
+            .trim()
+            .to_ascii_lowercase()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect();
+
+        match clean.as_str() {
+            "donkeykong" | "dk" => "donkey".to_string(),
+            "darksamus" => "samusd".to_string(),
+            "captainfalcon" => "captain".to_string(),
+            "jigglypuff" => "purin".to_string(),
+            "bowser" => "koopa".to_string(),
+            "drmario" => "mariod".to_string(),
+            "ganondorf" => "ganon".to_string(),
+            "mrgameandwatch" | "mrgamewatch" | "gw" => "gamewatch".to_string(),
+            "darkpit" => "pitb".to_string(),
+            "zerosuitsamus" | "zss" => "szerosuit".to_string(),
+            "squirtle" => "pzenigame".to_string(),
+            "ivysaur" => "pfushigisou".to_string(),
+            "charizard" => "plizardon".to_string(),
+            "pokemontrainer" | "ptrainer" => "pzenigame".to_string(),
+            "diddykong" => "diddy".to_string(),
+            "kingdedede" => "dedede".to_string(),
+            "olimar" | "alph" => "pikmin".to_string(),
+            "rob" => "robot".to_string(),
+            "villager" => "murabito".to_string(),
+            "megaman" => "rockman".to_string(),
+            "wiifittrainer" => "wiifit".to_string(),
+            "rosalina" | "rosalinaandluma" => "rosetta".to_string(),
+            "greninja" => "gekkouga".to_string(),
+            "robin" => "reflet".to_string(),
+            "bowserjr" => "koopajr".to_string(),
+            "corrin" => "kamui".to_string(),
+            "kingkrool" => "krool".to_string(),
+            "isabelle" => "shizue".to_string(),
+            "incineroar" => "gaogaen".to_string(),
+            "miibrawler" => "miifighter".to_string(),
+            "miiswordfighter" => "miiswordsman".to_string(),
+            "iceclimbers" | "iceclimber" => "popo".to_string(),
+            "piranhaplant" | "plant" => "packun".to_string(),
+            "joker" => "jack".to_string(),
+            "hero" => "brave".to_string(),
+            "banjo" | "banjoandkazooie" | "banjokazooie" => "buddy".to_string(),
+            "terry" => "dolly".to_string(),
+            "byleth" => "master".to_string(),
+            "minmin" => "tantan".to_string(),
+            "steve" | "alex" | "zombie" | "enderman" => "pickel".to_string(),
+            "sephiroth" => "edge".to_string(),
+            "pyra" => "eflame".to_string(),
+            "mythra" => "elight".to_string(),
+            "kazuya" => "demon".to_string(),
+            "sora" => "trail".to_string(),
+            _ => clean,
+        }
+    }
+
+    pub(crate) fn find_fighter_by_name(name: &str) -> Option<FighterSpec> {
+        let target = normalize_fighter_alias(name);
+        FIGHTERS.iter().copied().find(|f| f.codename == target)
+    }
+
+    pub(crate) fn fighter_for_item_key(key: &str) -> Option<FighterSpec> {
+        let k = key.trim().to_ascii_lowercase();
+        let codename = match k.as_str() {
+            "pacmanapple"
+            | "pacmanbell"
+            | "pacmanboss"
+            | "pacmancherry"
+            | "pacmankey"
+            | "pacmanmelon"
+            | "pacmanorange"
+            | "pacmanstrawberry"
+            | "poweresa" => "pacman",
+            "mechakoopa" => "koopajr",
+            "banana" | "diddypeanuts" => "diddy",
+            "linkbomb" | "linkarrow" => "link",
+            "younglinkbomb" => "younglink",
+            "toonlinkbomb" => "toonlink",
+            "peachdaikon" | "finalpeach" => "peach",
+            "daisydaikon" | "finaldaisy" => "daisy",
+            "robotgyro" => "robot",
+            "wariobike" | "wariobikea" | "wariobikeb" | "wariobikec" | "wariobiked" | "wariobikee" => {
+                "wario"
+            }
+            "book" | "thundersword" => "reflet",
+            "metalblade" => "rockman",
+            "wiifitball" => "wiifit",
+            "murabitofruit" | "log" | "wood" | "doll" => "murabito",
+            "kroolcrown" => "krool",
+            "snakegrenade" | "snakecbox" => "snake",
+            "simonholywater" => "simon",
+            "richterholywater" => "richter",
+            "buddybomb" => "buddy",
+            "pickelobject" | "pickelbomb" => "pickel",
+            _ => return None,
+        };
+        find_fighter_by_name(codename)
+    }
+
+    #[cfg(feature = "debug-log")]
+    pub(crate) fn format_mask(mask: u32) -> String {
+        let names: Vec<String> = (0..32u8)
+            .filter(|&c| (mask & (1u32 << c)) != 0)
+            .map(|c| format!("c{:02}", c))
+            .collect();
+        format!("[{}]", names.join(","))
+    }
+}
+
+// ============================================================================
+// Ditto match state & cache (coherent per match)
+// ============================================================================
+
+mod ditto {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use super::fighters::FighterSpec;
+
+    #[cfg(feature = "debug-log")]
+    use super::fighters::format_mask;
+
+    const DITTO_PRELOAD_CACHE_MS: u128 = 4_000;
+
+    struct DittoMatchCache {
+        slots_mask: u32,
+        chosen_costume: u8,
+        rolled_at_ms: u128,
+        saw_in_match: bool,
+    }
+
+    struct DittoState {
+        rng_state: u64,
+        per_fighter: HashMap<i32, DittoMatchCache>,
+    }
+
+    impl DittoState {
+        fn next_random(&mut self) -> u64 {
+            if self.rng_state == 0 {
+                let nanos = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_nanos() as u64)
+                    .unwrap_or(0x9E3779B97F4A7C15);
+                let mut z = nanos.wrapping_add(0x9E3779B97F4A7C15);
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
+                self.rng_state = z ^ (z >> 31);
+                if self.rng_state == 0 {
+                    self.rng_state = 0xDEADBEEFCAFEBABE;
+                }
+            }
+            let mut x = self.rng_state;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.rng_state = x;
+            x.wrapping_mul(0x2545F4914F6CDD1D)
+        }
+    }
+
+    static DITTO_STATE: Mutex<Option<DittoState>> = Mutex::new(None);
+
+    fn now_millis() -> u128 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0)
+    }
+
+    fn nth_set_bit(mask: u32, target_idx: u32) -> u8 {
+        let mut seen = 0u32;
+        for bit in 0..32u8 {
+            if (mask & (1u32 << bit)) != 0 {
+                if seen == target_idx {
+                    return bit;
+                }
+                seen += 1;
+            }
+        }
+        mask.trailing_zeros() as u8
+    }
+
+    pub(crate) fn pick_ditto_slot_cached(
+        spec: FighterSpec,
+        loaded_mask: u32,
+        modded_mask: u32,
+        in_match: bool,
+    ) -> u8 {
+        let now_ms = now_millis();
+        let Ok(mut guard) = DITTO_STATE.lock() else {
+            return modded_mask.trailing_zeros() as u8;
+        };
+        let state = guard.get_or_insert_with(|| DittoState {
+            rng_state: 0,
+            per_fighter: HashMap::new(),
+        });
+
+        if let Some(entry) = state.per_fighter.get_mut(&spec.kind) {
+            let same_slots = entry.slots_mask == loaded_mask;
+            let still_valid = (modded_mask & (1u32 << entry.chosen_costume)) != 0;
+            let within_preload = !entry.saw_in_match
+                && now_ms.saturating_sub(entry.rolled_at_ms) < DITTO_PRELOAD_CACHE_MS;
+
+            if same_slots && still_valid && (in_match || within_preload) {
+                if in_match {
+                    entry.saw_in_match = true;
+                }
+                return entry.chosen_costume;
+            }
+        }
+
+        let count = modded_mask.count_ones();
+        let idx = (state.next_random() % count as u64) as u32;
+        let winner = nth_set_bit(modded_mask, idx);
+
+        state.per_fighter.insert(
+            spec.kind,
+            DittoMatchCache {
+                slots_mask: loaded_mask,
+                chosen_costume: winner,
+                rolled_at_ms: now_ms,
+                saw_in_match: in_match,
+            },
+        );
+
+        oi_log!(
+            "DITTO [{}]: loaded={} modded={} -> RANDOM WINNER: c{:02}",
+            spec.codename,
+            format_mask(loaded_mask),
+            format_mask(modded_mask),
+            winner
+        );
+
+        winner
+    }
+}
+
+// ============================================================================
+// Configuration, auto-discovery & skin mod resolution
+// ============================================================================
+
+mod config {
+    use std::collections::{HashMap, HashSet};
+    use std::fs;
+    use std::io::ErrorKind;
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    use arcropolis_api::{get_api_version, hash40, is_mod_enabled};
+    use walkdir::WalkDir;
+
+    use super::fighters::{fighter_for_item_key, find_fighter_by_name, FighterSpec};
+    use super::{
+        variant_table_mut, HashEntry, ItemVariant, ARCROPOLIS_ROOT, CONFIG_PATH, MODS_ROOT,
+    };
+
+    pub(crate) struct ConfigEntry {
+        pub key: String,
+        pub mod_name: String,
+        pub costume: u8,
+        pub fighter: FighterSpec,
+        pub skin_mod: Option<String>,
+    }
+
+    struct SkinResolver {
+        workspace_hashes: Option<HashSet<u64>>,
+        cache: HashMap<String, bool>,
+    }
+
+    static SKIN_RESOLVER: Mutex<Option<SkinResolver>> = Mutex::new(None);
+
+    fn find_file_named(root: &str, name: &str) -> Option<PathBuf> {
+        if !Path::new(root).exists() {
+            return None;
+        }
+        for entry in WalkDir::new(root) {
+            let Ok(e) = entry else { continue };
+            if e.path().is_file() && e.file_name().to_string_lossy() == name {
+                return Some(e.path().to_path_buf());
+            }
+        }
+        None
+    }
+
+    fn lookup_workspace_value(content: &str, key: &str) -> Option<String> {
+        let pat = format!("\"{}\"", key);
+        let idx = content.find(&pat)?;
+        let rest = &content[idx + pat.len()..];
+        let colon = rest.find(':')?;
+        let rest2 = rest[colon + 1..].trim_start();
+        if !rest2.starts_with('"') {
+            return None;
+        }
+        let end = rest2[1..].find('"')?;
+        Some(rest2[1..1 + end].to_string())
+    }
+
+    fn parse_hash_array(content: &str) -> Vec<u64> {
+        content
+            .trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .split(',')
+            .filter_map(|t| t.trim().trim_end_matches(',').parse::<u64>().ok())
+            .collect()
+    }
+
+    fn load_workspace_enabled_hashes() -> Option<HashSet<u64>> {
+        let ws_active_path = find_file_named(ARCROPOLIS_ROOT, "workspace")?;
+        let ws_dir = ws_active_path.parent()?;
+        let ws_name = fs::read_to_string(&ws_active_path).ok()?.trim().to_string();
+
+        let mut list_file = ws_name.clone();
+        let ws_list_path = ws_dir.join("workspace_list");
+        let list_content_opt = if ws_list_path.exists() {
+            fs::read_to_string(&ws_list_path).ok()
+        } else {
+            find_file_named(ARCROPOLIS_ROOT, "workspace_list")
+                .and_then(|p| fs::read_to_string(p).ok())
+        };
+        if let Some(list_content) = list_content_opt {
+            if let Some(v) = lookup_workspace_value(&list_content, &ws_name) {
+                list_file = v;
+            }
+        }
+
+        let list_path = if ws_dir.join(&list_file).exists() {
+            ws_dir.join(&list_file)
+        } else {
+            find_file_named(ARCROPOLIS_ROOT, &list_file)?
+        };
+
+        let raw = fs::read_to_string(&list_path).ok()?;
+        let hashes: HashSet<u64> = parse_hash_array(&raw).into_iter().collect();
+        oi_log!(
+            "SKIN WORKSPACE: '{}' ({}) loaded ({} hashes)",
+            ws_name,
+            list_path.display(),
+            hashes.len()
+        );
+        Some(hashes)
+    }
+
+    fn skin_hash_candidates(skin_mod: &str) -> Vec<(String, u64)> {
+        let clean = skin_mod.trim().trim_end_matches(&['/', '\\'][..]);
+        let name_only = clean.strip_prefix(MODS_ROOT).unwrap_or(clean);
+
+        let raw = [
+            format!("sd:/ultimate/mods/{}", name_only),
+            format!("ultimate/mods/{}", name_only),
+            format!("mods/{}", name_only),
+            name_only.to_string(),
+            format!("sd:/ultimate/mods/{}/", name_only),
+            format!("ultimate/mods/{}/", name_only),
+            format!("mods/{}/", name_only),
+        ];
+
+        let mut out = Vec::with_capacity(raw.len() * 2);
+        for s in raw.iter() {
+            let lower = s.to_ascii_lowercase();
+            out.push((s.clone(), hash40(s).as_u64()));
+            if lower != *s {
+                out.push((lower.clone(), hash40(&lower).as_u64()));
+            }
+        }
+        out
+    }
+
+    pub(crate) fn is_skin_mod_enabled(skin_mod: &str) -> bool {
+        let Ok(mut guard) = SKIN_RESOLVER.lock() else {
+            return false;
+        };
+
+        let resolver = guard.get_or_insert_with(|| SkinResolver {
+            workspace_hashes: load_workspace_enabled_hashes(),
+            cache: HashMap::new(),
+        });
+
+        if let Some(&cached) = resolver.cache.get(skin_mod) {
+            return cached;
+        }
+
+        let candidates = skin_hash_candidates(skin_mod);
+        let ver = get_api_version();
+        let api_ok = ver.major > 1 || (ver.major == 1 && ver.minor >= 8);
+
+        if api_ok {
+            for (cand, _h) in &candidates {
+                if is_mod_enabled(hash40(cand)) {
+                    oi_log!(
+                        "MOD ENABLED: '{}' via is_mod_enabled('{}') ({:#x})",
+                        skin_mod,
+                        cand,
+                        _h
+                    );
+                    resolver.cache.insert(skin_mod.to_string(), true);
+                    return true;
+                }
+            }
+        }
+
+        if let Some(ref ws_hashes) = resolver.workspace_hashes {
+            for (_cand, h) in &candidates {
+                if ws_hashes.contains(h) {
+                    oi_log!(
+                        "MOD ENABLED: '{}' via workspace('{}') ({})",
+                        skin_mod,
+                        _cand,
+                        h
+                    );
+                    resolver.cache.insert(skin_mod.to_string(), true);
+                    return true;
+                }
+            }
+        }
+
+        resolver.cache.insert(skin_mod.to_string(), false);
+        false
+    }
+
+    fn parse_slot(txt: &str) -> Option<u8> {
+        let s = txt.trim();
+        if s.len() == 3 && s.starts_with('c') && s[1..].chars().all(|c| c.is_ascii_digit()) {
+            s[1..].parse::<u8>().ok()
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn load_config() -> Vec<ConfigEntry> {
+        let content = match fs::read_to_string(CONFIG_PATH) {
+            Ok(c) => c,
+            Err(e) => {
+                if e.kind() == ErrorKind::NotFound {
+                    oi_log!("CONFIG: {} not found, using auto-discovery only", CONFIG_PATH);
+                } else {
+                    oi_log!("CONFIG WARN: failed reading {}: {}", CONFIG_PATH, e);
+                }
+                return Vec::new();
+            }
+        };
+
+        let mut out = Vec::new();
+        for (lineno, raw) in content.lines().enumerate() {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let parts: Vec<&str> = line.split(',').map(|p| p.trim()).collect();
+            if !(3..=5).contains(&parts.len()) {
+                oi_log!(
+                    "CONFIG WARN: line {} rejected (format: item_key,item_mod,slot[,fighter[,skin_mod]])",
+                    lineno + 1
+                );
+                continue;
+            }
+            let (key, mod_name, slot_txt) = (parts[0], parts[1], parts[2]);
+            if key.is_empty() || mod_name.is_empty() {
+                oi_log!("CONFIG WARN: line {} rejected (empty key or mod)", lineno + 1);
+                continue;
+            }
+
+            let fighter = if parts.len() >= 4 && !parts[3].is_empty() {
+                match find_fighter_by_name(parts[3]) {
+                    Some(f) => f,
+                    None => {
+                        oi_log!(
+                            "CONFIG WARN: line {} rejected (unknown fighter '{}')",
+                            lineno + 1,
+                            parts[3]
+                        );
+                        continue;
+                    }
+                }
+            } else {
+                match fighter_for_item_key(key) {
+                    Some(f) => f,
+                    None => {
+                        oi_log!(
+                            "CONFIG WARN: line {} rejected (item '{}' needs explicit 4th fighter field)",
+                            lineno + 1,
+                            key
+                        );
+                        continue;
+                    }
+                }
+            };
+
+            let skin_mod = parts
+                .get(4)
+                .map(|s| s.trim().trim_end_matches(&['/', '\\'][..]))
+                .filter(|s| !s.is_empty())
+                .map(|s| s.strip_prefix(MODS_ROOT).unwrap_or(s).to_string());
+
+            match parse_slot(slot_txt) {
+                Some(costume) => out.push(ConfigEntry {
+                    key: key.to_string(),
+                    mod_name: mod_name.to_string(),
+                    costume,
+                    fighter,
+                    skin_mod,
+                }),
+                None => oi_log!(
+                    "CONFIG WARN: line {} rejected (invalid slot '{}')",
+                    lineno + 1,
+                    slot_txt
+                ),
+            }
+        }
+
+        oi_log!("CONFIG: {} explicit entries loaded", out.len());
+        out
+    }
+
+    fn infer_single_fighter_from_mod(mod_dir: &Path) -> Option<FighterSpec> {
+        let fighter_dir = mod_dir.join("fighter");
+        let entries = fs::read_dir(&fighter_dir).ok()?;
+        let mut found: Option<FighterSpec> = None;
+
+        for entry in entries.flatten() {
+            if !entry.path().is_dir() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            if let Some(spec) = find_fighter_by_name(&name) {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(spec);
+            }
+        }
+        found
+    }
+
+    pub(crate) fn discover_enabled_mods(entries: &mut Vec<ConfigEntry>) {
+        let ver = get_api_version();
+        let can_check_enabled = ver.major > 1 || (ver.major == 1 && ver.minor >= 8);
+        if !can_check_enabled {
+            let has_ws = SKIN_RESOLVER
+                .lock()
+                .ok()
+                .and_then(|mut g| {
+                    let r = g.get_or_insert_with(|| SkinResolver {
+                        workspace_hashes: load_workspace_enabled_hashes(),
+                        cache: HashMap::new(),
+                    });
+                    r.workspace_hashes.as_ref().map(|s| !s.is_empty())
+                })
+                .unwrap_or(false);
+            if !has_ws {
+                return;
+            }
+        }
+
+        let Ok(mod_dirs) = fs::read_dir(MODS_ROOT) else {
+            return;
+        };
+
+        let mut seen: HashSet<(String, String, u8)> = entries
+            .iter()
+            .map(|e| (e.key.clone(), e.mod_name.clone(), e.costume))
+            .collect();
+
+        for dir_entry in mod_dirs.flatten() {
+            let mod_path = dir_entry.path();
+            if !mod_path.is_dir() {
+                continue;
+            }
+            let item_root = mod_path.join("item");
+            if !item_root.is_dir() {
+                continue;
+            }
+
+            let mod_name = dir_entry.file_name().to_string_lossy().to_string();
+            if !is_skin_mod_enabled(&mod_name) {
+                continue;
+            }
+
+            let inferred_fighter = infer_single_fighter_from_mod(&mod_path);
+            let Ok(item_keys) = fs::read_dir(&item_root) else {
+                continue;
+            };
+
+            for key_entry in item_keys.flatten() {
+                let key_path = key_entry.path();
+                if !key_path.is_dir() {
+                    continue;
+                }
+                let key = key_entry.file_name().to_string_lossy().to_string();
+                let Some(fighter) = fighter_for_item_key(&key).or(inferred_fighter) else {
+                    continue;
+                };
+
+                let mut discovered_slots = HashSet::new();
+                for f in WalkDir::new(&key_path).into_iter().flatten() {
+                    if !f.path().is_file() {
+                        continue;
+                    }
+                    let Ok(rel) = f.path().strip_prefix(&mod_path) else {
+                        continue;
+                    };
+                    let rel_str = rel.to_string_lossy().replace('\\', "/");
+                    if let Some(slot_tok) = slot_of_rel(&rel_str) {
+                        if let Some(c) = parse_slot(&slot_tok) {
+                            if (1..=7).contains(&c) {
+                                discovered_slots.insert(c);
+                            }
+                        }
+                    }
+                }
+
+                for costume in discovered_slots {
+                    if seen.insert((key.clone(), mod_name.clone(), costume)) {
+                        oi_log!(
+                            "AUTO-DISCOVER: item='{}' mod='{}' slot=c{:02} fighter={}",
+                            key,
+                            mod_name,
+                            costume,
+                            fighter.codename
+                        );
+                        entries.push(ConfigEntry {
+                            key: key.clone(),
+                            mod_name: mod_name.clone(),
+                            costume,
+                            fighter,
+                            skin_mod: None,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    fn slot_of_rel(rel: &str) -> Option<String> {
+        rel.split('/')
+            .find(|seg| {
+                seg.len() == 3 && seg.starts_with('c') && seg[1..].chars().all(|c| c.is_ascii_digit())
+            })
+            .map(|s| s.to_string())
+    }
+
+    fn c00_equivalent(rel: &str, src_slot: &str) -> String {
+        let pat = format!("/{}/", src_slot);
+        if rel.contains(&pat) {
+            rel.replacen(&pat, "/c00/", 1)
+        } else {
+            rel.replacen(src_slot, "c00", 1)
+        }
+    }
+
+    pub(crate) fn collect_entry(cfg: &ConfigEntry) {
+        let mod_root = Path::new(MODS_ROOT).join(&cfg.mod_name);
+        if !mod_root.exists() {
+            oi_log!(
+                "ENTRY WARN: mod '{}' does not exist under {}",
+                cfg.mod_name,
+                MODS_ROOT
+            );
+            return;
+        }
+
+        let src_slot = format!("c{:02}", cfg.costume);
+        let logical_prefix = format!("item/{}/", cfg.key);
+        #[cfg(feature = "debug-log")]
+        let mut found = 0usize;
+
+        for entry in WalkDir::new(&mod_root).into_iter().flatten() {
+            if !entry.path().is_file() {
+                continue;
+            }
+            let Ok(rel) = entry.path().strip_prefix(&mod_root) else {
+                continue;
+            };
+            let rel_raw = rel.to_string_lossy().replace('\\', "/");
+
+            if !rel_raw.starts_with(&logical_prefix) {
+                continue;
+            }
+            if slot_of_rel(&rel_raw).as_deref() != Some(src_slot.as_str()) {
+                continue;
+            }
+
+            let c00_path = c00_equivalent(&rel_raw, &src_slot);
+            let h40 = hash40(&c00_path);
+            let hash = h40.as_u64();
+
+            let Ok(meta) = fs::metadata(entry.path()) else {
+                continue;
+            };
+            let declared_len = meta.len() as usize;
+
+            let table = variant_table_mut();
+            let hash_entry = table.entry(hash).or_insert_with(|| HashEntry {
+                h40,
+                max_len: 0,
+                fighter: cfg.fighter,
+                variants: Vec::new(),
+                #[cfg(feature = "debug-log")]
+                c00_path: c00_path.clone(),
+            });
+
+            if declared_len > hash_entry.max_len {
+                hash_entry.max_len = declared_len;
+            }
+
+            if hash_entry
+                .variants
+                .iter()
+                .any(|v| v.costume == cfg.costume && v.skin_mod == cfg.skin_mod)
+            {
+                continue;
+            }
+
+            hash_entry.variants.push(ItemVariant {
+                costume: cfg.costume,
+                skin_mod: cfg.skin_mod.clone(),
+                path: entry.path().to_path_buf(),
+                #[cfg(feature = "debug-log")]
+                mod_name: cfg.mod_name.clone(),
+            });
+            #[cfg(feature = "debug-log")]
+            {
+                found += 1;
+            }
+
+            oi_log!(
+                "VARIANT '{}' '{:#x}' ('{}') c{:02} skin='{}' -> {} ({} bytes)",
+                cfg.fighter.codename,
+                hash,
+                c00_path,
+                cfg.costume,
+                cfg.skin_mod.as_deref().unwrap_or("*"),
+                entry.path().display(),
+                declared_len
+            );
+        }
+
+        #[cfg(feature = "debug-log")]
+        if found == 0 {
+            oi_log!(
+                "ENTRY WARN: '{}' produced no files (mod='{}', slot='{}')",
+                cfg.key,
+                cfg.mod_name,
+                src_slot
+            );
+        }
+    }
+}
+
+// ============================================================================
+// Core runtime callback & slot resolution
+// ============================================================================
+
+use config::{collect_entry, discover_enabled_mods, is_skin_mod_enabled, load_config};
+use ditto::pick_ditto_slot_cached;
+use fighters::{build_probe_hashes, FighterSpec, ProbeHashes, MAX_FIGHTER_KINDS};
+
+#[cfg(feature = "debug-log")]
+use fighters::format_mask;
 
 const BATTLE_OBJECT_ID_INVALID: u32 = 0x5000_0000;
-const MAX_FIGHTER_KINDS: usize = 128;
-
-#[derive(Copy, Clone, Eq, PartialEq)]
-struct FighterSpec {
-    codename: &'static str,
-    ui_codename: Option<&'static str>,
-    kind: i32,
-}
-
-const fn fspec(codename: &'static str, kind: i32) -> FighterSpec {
-    FighterSpec {
-        codename,
-        ui_codename: None,
-        kind,
-    }
-}
-
-const fn fspec_ui(codename: &'static str, ui_codename: &'static str, kind: i32) -> FighterSpec {
-    FighterSpec {
-        codename,
-        ui_codename: Some(ui_codename),
-        kind,
-    }
-}
-
-static FIGHTERS: &[FighterSpec] = &[
-    fspec("mario", 0x00),
-    fspec("donkey", 0x01),
-    fspec("link", 0x02),
-    fspec("samus", 0x03),
-    fspec("samusd", 0x04),
-    fspec("yoshi", 0x05),
-    fspec("kirby", 0x06),
-    fspec("fox", 0x07),
-    fspec("pikachu", 0x08),
-    fspec("luigi", 0x09),
-    fspec("ness", 0x0A),
-    fspec("captain", 0x0B),
-    fspec("purin", 0x0C),
-    fspec("peach", 0x0D),
-    fspec("daisy", 0x0E),
-    fspec("koopa", 0x0F),
-    fspec("sheik", 0x10),
-    fspec("zelda", 0x11),
-    fspec("mariod", 0x12),
-    fspec("pichu", 0x13),
-    fspec("falco", 0x14),
-    fspec("marth", 0x15),
-    fspec("lucina", 0x16),
-    fspec("younglink", 0x17),
-    fspec("ganon", 0x18),
-    fspec("mewtwo", 0x19),
-    fspec("roy", 0x1A),
-    fspec("chrom", 0x1B),
-    fspec("gamewatch", 0x1C),
-    fspec("metaknight", 0x1D),
-    fspec("pit", 0x1E),
-    fspec("pitb", 0x1F),
-    fspec("szerosuit", 0x20),
-    fspec("wario", 0x21),
-    fspec("snake", 0x22),
-    fspec("ike", 0x23),
-    fspec_ui("pzenigame", "ptrainer", 0x24),
-    fspec_ui("pfushigisou", "ptrainer", 0x25),
-    fspec_ui("plizardon", "ptrainer", 0x26),
-    fspec("diddy", 0x27),
-    fspec("lucas", 0x28),
-    fspec("sonic", 0x29),
-    fspec("dedede", 0x2A),
-    fspec("pikmin", 0x2B),
-    fspec("lucario", 0x2C),
-    fspec("robot", 0x2D),
-    fspec("toonlink", 0x2E),
-    fspec("wolf", 0x2F),
-    fspec("murabito", 0x30),
-    fspec("rockman", 0x31),
-    fspec("wiifit", 0x32),
-    fspec("rosetta", 0x33),
-    fspec("littlemac", 0x34),
-    fspec("gekkouga", 0x35),
-    fspec("palutena", 0x36),
-    fspec("pacman", 0x37),
-    fspec("reflet", 0x38),
-    fspec("shulk", 0x39),
-    fspec("koopajr", 0x3A),
-    fspec("duckhunt", 0x3B),
-    fspec("ryu", 0x3C),
-    fspec("ken", 0x3D),
-    fspec("cloud", 0x3E),
-    fspec("kamui", 0x3F),
-    fspec("bayonetta", 0x40),
-    fspec("inkling", 0x41),
-    fspec("ridley", 0x42),
-    fspec("simon", 0x43),
-    fspec("richter", 0x44),
-    fspec("krool", 0x45),
-    fspec("shizue", 0x46),
-    fspec("gaogaen", 0x47),
-    fspec("miifighter", 0x48),
-    fspec("miiswordsman", 0x49),
-    fspec("miigunner", 0x4A),
-    fspec_ui("popo", "ice_climber", 0x4B),
-    fspec_ui("nana", "ice_climber", 0x4C),
-    fspec("packun", 0x51),
-    fspec("jack", 0x52),
-    fspec("brave", 0x53),
-    fspec("buddy", 0x54),
-    fspec("dolly", 0x55),
-    fspec("master", 0x56),
-    fspec("tantan", 0x57),
-    fspec("pickel", 0x58),
-    fspec("edge", 0x59),
-    fspec_ui("eflame", "element", 0x5A),
-    fspec_ui("elight", "element", 0x5B),
-    fspec("demon", 0x5C),
-    fspec("trail", 0x5D),
-];
-
-fn normalize_fighter_alias(name: &str) -> String {
-    let clean: String = name
-        .trim()
-        .to_ascii_lowercase()
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .collect();
-
-    match clean.as_str() {
-        "donkeykong" | "dk" => "donkey".to_string(),
-        "darksamus" => "samusd".to_string(),
-        "captainfalcon" => "captain".to_string(),
-        "jigglypuff" => "purin".to_string(),
-        "bowser" => "koopa".to_string(),
-        "drmario" => "mariod".to_string(),
-        "ganondorf" => "ganon".to_string(),
-        "mrgameandwatch" | "mrgamewatch" | "gw" => "gamewatch".to_string(),
-        "darkpit" => "pitb".to_string(),
-        "zerosuitsamus" | "zss" => "szerosuit".to_string(),
-        "squirtle" => "pzenigame".to_string(),
-        "ivysaur" => "pfushigisou".to_string(),
-        "charizard" => "plizardon".to_string(),
-        "pokemontrainer" | "ptrainer" => "pzenigame".to_string(),
-        "diddykong" => "diddy".to_string(),
-        "kingdedede" => "dedede".to_string(),
-        "olimar" | "alph" => "pikmin".to_string(),
-        "rob" => "robot".to_string(),
-        "villager" => "murabito".to_string(),
-        "megaman" => "rockman".to_string(),
-        "wiifittrainer" => "wiifit".to_string(),
-        "rosalina" | "rosalinaandluma" => "rosetta".to_string(),
-        "greninja" => "gekkouga".to_string(),
-        "robin" => "reflet".to_string(),
-        "bowserjr" => "koopajr".to_string(),
-        "corrin" => "kamui".to_string(),
-        "kingkrool" => "krool".to_string(),
-        "isabelle" => "shizue".to_string(),
-        "incineroar" => "gaogaen".to_string(),
-        "miibrawler" => "miifighter".to_string(),
-        "miiswordfighter" => "miiswordsman".to_string(),
-        "iceclimbers" | "iceclimber" => "popo".to_string(),
-        "piranhaplant" | "plant" => "packun".to_string(),
-        "joker" => "jack".to_string(),
-        "hero" => "brave".to_string(),
-        "banjo" | "banjoandkazooie" | "banjokazooie" => "buddy".to_string(),
-        "terry" => "dolly".to_string(),
-        "byleth" => "master".to_string(),
-        "minmin" => "tantan".to_string(),
-        "steve" | "alex" | "zombie" | "enderman" => "pickel".to_string(),
-        "sephiroth" => "edge".to_string(),
-        "pyra" => "eflame".to_string(),
-        "mythra" => "elight".to_string(),
-        "kazuya" => "demon".to_string(),
-        "sora" => "trail".to_string(),
-        _ => clean,
-    }
-}
-
-fn find_fighter_by_name(name: &str) -> Option<FighterSpec> {
-    let target = normalize_fighter_alias(name);
-    FIGHTERS
-        .iter()
-        .copied()
-        .find(|f| f.codename == target)
-}
-
-fn fighter_for_item_key(key: &str) -> Option<FighterSpec> {
-    let k = key.trim().to_ascii_lowercase();
-    let codename = match k.as_str() {
-        // Pac-Man
-        "pacmanapple"
-        | "pacmanbell"
-        | "pacmanboss"
-        | "pacmancherry"
-        | "pacmankey"
-        | "pacmanmelon"
-        | "pacmanorange"
-        | "pacmanstrawberry"
-        | "poweresa" => "pacman",
-        // Bowser Jr.
-        "mechakoopa" => "koopajr",
-        // Diddy Kong
-        "banana" | "diddypeanuts" => "diddy",
-        // Link / Young Link / Toon Link
-        "linkbomb" | "linkarrow" => "link",
-        "younglinkbomb" => "younglink",
-        "toonlinkbomb" => "toonlink",
-        // Peach / Daisy
-        "peachdaikon" | "finalpeach" => "peach",
-        "daisydaikon" | "finaldaisy" => "daisy",
-        // R.O.B.
-        "robotgyro" => "robot",
-        // Wario
-        "wariobike" | "wariobikea" | "wariobikeb" | "wariobikec" | "wariobiked" | "wariobikee" => {
-            "wario"
-        }
-        // Robin
-        "book" | "thundersword" => "reflet",
-        // Mega Man
-        "metalblade" => "rockman",
-        // Wii Fit Trainer
-        "wiifitball" => "wiifit",
-        // Villager
-        "murabitofruit" | "log" | "wood" | "doll" => "murabito",
-        // King K. Rool
-        "kroolcrown" => "krool",
-        // Snake
-        "snakegrenade" | "snakecbox" => "snake",
-        // Simon / Richter
-        "simonholywater" => "simon",
-        "richterholywater" => "richter",
-        // Banjo & Kazooie
-        "buddybomb" => "buddy",
-        // Steve
-        "pickelobject" | "pickelbomb" => "pickel",
-        _ => return None,
-    };
-    find_fighter_by_name(codename)
-}
 
 #[allow(improper_ctypes)]
 extern "C" {
@@ -297,8 +1006,81 @@ extern "C" {
     fn utility_get_kind(module_accessor: *const BattleObjectModuleAccessor) -> i32;
 }
 
+pub(crate) struct ItemVariant {
+    pub costume: u8,
+    pub skin_mod: Option<String>,
+    pub path: PathBuf,
+    #[cfg(feature = "debug-log")]
+    pub mod_name: String,
+}
+
+pub(crate) struct HashEntry {
+    pub h40: Hash40,
+    pub max_len: usize,
+    pub fighter: FighterSpec,
+    pub variants: Vec<ItemVariant>,
+    #[cfg(feature = "debug-log")]
+    pub c00_path: String,
+}
+
+static mut VARIANT_TABLE: Option<HashMap<u64, HashEntry>> = None;
+static mut PROBE_TABLE: Option<Vec<Option<ProbeHashes>>> = None;
+
+pub(crate) fn variant_table_mut() -> &'static mut HashMap<u64, HashEntry> {
+    unsafe {
+        let table = &raw mut VARIANT_TABLE;
+        if (*table).is_none() {
+            *table = Some(HashMap::new());
+        }
+        (*table).as_mut().unwrap()
+    }
+}
+
+pub(crate) fn variant_table() -> Option<&'static HashMap<u64, HashEntry>> {
+    unsafe { (*(&raw const VARIANT_TABLE)).as_ref() }
+}
+
+fn init_probe_table() {
+    let mut table: Vec<Option<ProbeHashes>> = Vec::with_capacity(MAX_FIGHTER_KINDS);
+    for _ in 0..MAX_FIGHTER_KINDS {
+        table.push(None);
+    }
+
+    if let Some(variants) = variant_table() {
+        for entry in variants.values() {
+            if entry.fighter.kind >= 0 {
+                let idx = entry.fighter.kind as usize;
+                if idx < MAX_FIGHTER_KINDS && table[idx].is_none() {
+                    table[idx] = Some(build_probe_hashes(entry.fighter));
+                }
+            }
+        }
+    }
+
+    unsafe {
+        PROBE_TABLE = Some(table);
+    }
+}
+
+fn get_probe_hashes(kind: i32) -> Option<&'static ProbeHashes> {
+    if kind < 0 {
+        return None;
+    }
+    let idx = kind as usize;
+    if idx >= MAX_FIGHTER_KINDS {
+        return None;
+    }
+    let table: &Vec<Option<ProbeHashes>> = unsafe { (*(&raw const PROBE_TABLE)).as_ref()? };
+    table.get(idx)?.as_ref()
+}
+
+#[cfg(feature = "debug-log")]
 const ATOMIC_UNSET: AtomicU32 = AtomicU32::new(u32::MAX);
+#[cfg(feature = "debug-log")]
 static LAST_PROBE_MASKS: [AtomicU32; MAX_FIGHTER_KINDS] = [ATOMIC_UNSET; MAX_FIGHTER_KINDS];
+
+#[cfg(feature = "debug-log")]
+static CALLBACK_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn color_work_id() -> WorkId {
     let raw_color_id = ((WorkType::Int as u32) << 0x1C)
@@ -307,81 +1089,88 @@ fn color_work_id() -> WorkId {
     WorkId::try_from(raw_color_id).expect("Invalid COLOR WorkId")
 }
 
-fn mask_to_slots(mask: u8) -> Vec<u8> {
-    (0..8u8).filter(|&c| (mask & (1 << c)) != 0).collect()
-}
-
-fn format_slot_list(slots: &[u8]) -> String {
-    let names: Vec<String> = slots.iter().map(|c| format!("c{:02}", c)).collect();
-    format!("[{}]", names.join(","))
-}
-
-fn format_mask(mask: u8) -> String {
-    format_slot_list(&mask_to_slots(mask))
-}
-
-fn is_any_loaded(paths: &[String]) -> bool {
-    paths.iter().any(|p| is_file_loaded(hash40(p)))
-}
-
-fn probe_ui_mask(prefix: &str, codename: &str, ui_alt: Option<&str>) -> u8 {
-    let mut mask = 0u8;
-    for c in 0..8u8 {
-        let p = format!("ui/replace/chara/{}/{}_{}_{:02}.bntx", prefix, prefix, codename, c);
-        let mut hit = is_file_loaded(hash40(&p));
+fn probe_mask(primary: &[Hash40; 8], alt: Option<&[Hash40; 8]>) -> u32 {
+    let mut mask = 0u32;
+    for c in 0..8usize {
+        let mut hit = is_file_loaded(primary[c].clone());
         if !hit {
-            if let Some(alt) = ui_alt {
-                let p_alt = format!("ui/replace/chara/{}/{}_{}_{:02}.bntx", prefix, prefix, alt, c);
-                hit = is_file_loaded(hash40(&p_alt));
+            if let Some(alt_arr) = alt {
+                hit = is_file_loaded(alt_arr[c].clone());
             }
         }
         if hit {
-            mask |= 1 << c;
+            mask |= 1u32 << c;
         }
     }
     mask
 }
 
-fn probe_fighter_loaded_slots(spec: FighterSpec) -> (u8, u8, u8, u8) {
-    let mut body_mask: u8 = 0;
+fn probe_body_mask(body: &[[Hash40; 3]; 8]) -> u32 {
+    let mut mask = 0u32;
+    for c in 0..8usize {
+        if is_file_loaded(body[c][0].clone())
+            || is_file_loaded(body[c][1].clone())
+            || is_file_loaded(body[c][2].clone())
+        {
+            mask |= 1u32 << c;
+        }
+    }
+    mask
+}
 
-    for c in 0..8u8 {
-        let body_paths = [
-            format!("fighter/{}/model/body/c{:02}/model.numdlb", spec.codename, c),
-            format!("fighter/{}/model/body/c{:02}/model.numatb", spec.codename, c),
-            format!("fighter/{}/model/body/c{:02}/model.nusktb", spec.codename, c),
-        ];
-        if is_any_loaded(&body_paths) {
-            body_mask |= 1 << c;
+fn probe_fighter_loaded_slots(spec: FighterSpec) -> u32 {
+    let Some(probe) = get_probe_hashes(spec.kind) else {
+        return 0;
+    };
+
+    #[cfg(feature = "debug-log")]
+    {
+        let chara4_mask = probe_mask(&probe.chara4, probe.chara4_alt.as_ref());
+        let chara3_mask = probe_mask(&probe.chara3, probe.chara3_alt.as_ref());
+        let body_mask = probe_body_mask(&probe.body);
+
+        let packed = (body_mask & 0xFF)
+            | ((chara3_mask & 0xFF) << 8)
+            | ((chara4_mask & 0xFF) << 16);
+        let idx = spec.kind as usize;
+        if idx < MAX_FIGHTER_KINDS && LAST_PROBE_MASKS[idx].swap(packed, Ordering::Relaxed) != packed
+        {
+            oi_log!(
+                "PROBE FILE_LOADED [{}]: chara4={} chara3={} body={}",
+                spec.codename,
+                format_mask(chara4_mask),
+                format_mask(chara3_mask),
+                format_mask(body_mask),
+            );
+        }
+
+        if chara4_mask != 0 {
+            chara4_mask
+        } else if chara3_mask != 0 {
+            chara3_mask
+        } else {
+            body_mask
         }
     }
 
-    let chara3_mask = probe_ui_mask("chara_3", spec.codename, spec.ui_codename);
-    let chara4_mask = probe_ui_mask("chara_4", spec.codename, spec.ui_codename);
-    let chara1_mask = probe_ui_mask("chara_1", spec.codename, spec.ui_codename);
-
-    let packed = (body_mask as u32)
-        | ((chara3_mask as u32) << 8)
-        | ((chara4_mask as u32) << 16)
-        | ((chara1_mask as u32) << 24);
-    let idx = spec.kind as usize;
-    if idx < MAX_FIGHTER_KINDS && LAST_PROBE_MASKS[idx].swap(packed, Ordering::Relaxed) != packed {
-        oi_log(&format!(
-            "PROBE FILE_LOADED [{}]: chara4={} chara3={} body={} chara1={}",
-            spec.codename,
-            format_mask(chara4_mask),
-            format_mask(chara3_mask),
-            format_mask(body_mask),
-            format_mask(chara1_mask),
-        ));
+    #[cfg(not(feature = "debug-log"))]
+    {
+        let chara4_mask = probe_mask(&probe.chara4, probe.chara4_alt.as_ref());
+        if chara4_mask != 0 {
+            return chara4_mask;
+        }
+        let chara3_mask = probe_mask(&probe.chara3, probe.chara3_alt.as_ref());
+        if chara3_mask != 0 {
+            return chara3_mask;
+        }
+        probe_body_mask(&probe.body)
     }
-
-    (body_mask, chara3_mask, chara4_mask, chara1_mask)
 }
 
-fn detect_fighter_slots(spec: FighterSpec, color_id: WorkId) -> (Vec<u8>, bool, String) {
+/// Detects all loaded costume slots for a fighter as a bitmask (`(slot_mask, in_match)`).
+fn detect_fighter_slots(spec: FighterSpec, color_id: WorkId) -> (u32, bool) {
     let mut in_match = false;
-    let mut live_slots: Vec<u8> = Vec::new();
+    let mut live_mask = 0u32;
 
     if let Some(fm) = FighterManager::instance() {
         let count = fm.entry_count();
@@ -396,8 +1185,7 @@ fn detect_fighter_slots(spec: FighterSpec, color_id: WorkId) -> (Vec<u8>, bool, 
             if acc.is_null() {
                 continue;
             }
-            let kind = unsafe { utility_get_kind(acc) };
-            if kind != spec.kind {
+            if unsafe { utility_get_kind(acc) } != spec.kind {
                 continue;
             }
             let work = unsafe { (*acc).work() };
@@ -405,120 +1193,30 @@ fn detect_fighter_slots(spec: FighterSpec, color_id: WorkId) -> (Vec<u8>, bool, 
                 continue;
             }
             let color = work.get_int(color_id);
-            if (0..=255).contains(&color) {
-                let c = color as u8;
-                if !live_slots.contains(&c) {
-                    live_slots.push(c);
-                }
+            if (0..32).contains(&color) {
+                live_mask |= 1u32 << (color as u32);
             }
         }
     }
 
-    if !live_slots.is_empty() {
-        live_slots.sort_unstable();
-        let desc = format!(
-            "[{}] FighterManager slots={}",
-            spec.codename,
-            format_slot_list(&live_slots)
-        );
-        return (live_slots, in_match, desc);
+    if live_mask != 0 {
+        return (live_mask, in_match);
     }
 
-    let (body_mask, chara3_mask, chara4_mask, _chara1_mask) = probe_fighter_loaded_slots(spec);
-    let (chosen_mask, source) = if chara4_mask != 0 {
-        (chara4_mask, "chara4")
-    } else if chara3_mask != 0 {
-        (chara3_mask, "chara3")
-    } else {
-        (body_mask, "body")
-    };
-
-    let probed_slots = mask_to_slots(chosen_mask);
-    let desc = if probed_slots.is_empty() {
-        format!(
-            "[{}] no loaded slots (chara4={}, chara3={}, body={})",
-            spec.codename,
-            format_mask(chara4_mask),
-            format_mask(chara3_mask),
-            format_mask(body_mask),
-        )
-    } else {
-        format!(
-            "[{}] via is_file_loaded({}={})",
-            spec.codename,
-            source,
-            format_slot_list(&probed_slots)
-        )
-    };
-
-    (probed_slots, in_match, desc)
+    (probe_fighter_loaded_slots(spec), in_match)
 }
 
-#[cfg(feature = "fighter-diag")]
-fn resolve_fighter_costume(spec: FighterSpec, color_id: WorkId) -> (Option<u8>, String) {
-    let (slots, _in_match, desc) = detect_fighter_slots(spec, color_id);
-    if slots.len() == 1 {
-        (Some(slots[0]), desc)
-    } else {
-        (None, desc)
-    }
-}
-
-const DITTO_PRELOAD_CACHE_MS: u128 = 4_000;
-
-struct DittoMatchCache {
-    slots: Vec<u8>,
-    chosen_costume: u8,
-    rolled_at_ms: u128,
-    saw_in_match: bool,
-}
-
-struct DittoState {
-    rng_state: u64,
-    per_fighter: HashMap<i32, DittoMatchCache>,
-}
-
-impl DittoState {
-    fn next_random(&mut self) -> u64 {
-        if self.rng_state == 0 {
-            let nanos = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_nanos() as u64)
-                .unwrap_or(0x9E3779B97F4A7C15);
-            let mut z = nanos.wrapping_add(0x9E3779B97F4A7C15);
-            z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
-            self.rng_state = z ^ (z >> 31);
-            if self.rng_state == 0 {
-                self.rng_state = 0xDEADBEEFCAFEBABE;
-            }
-        }
-        let mut x = self.rng_state;
-        x ^= x >> 12;
-        x ^= x << 25;
-        x ^= x >> 27;
-        self.rng_state = x;
-        x.wrapping_mul(0x2545F4914F6CDD1D)
-    }
-}
-
-static DITTO_STATE: Mutex<Option<DittoState>> = Mutex::new(None);
-
-fn now_millis() -> u128 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0)
-}
-
-fn active_modded_slots_for_fighter(spec: FighterSpec, candidate_slots: &[u8]) -> Vec<u8> {
+fn active_modded_slots_mask(kind: i32, candidate_mask: u32) -> u32 {
     let Some(table) = variant_table() else {
-        return Vec::new();
+        return 0;
     };
-    let mut out = Vec::new();
-    for &slot in candidate_slots {
-        let has_active_mod = table.values().any(|entry| {
-            entry.fighter.kind == spec.kind
+    let mut out_mask = 0u32;
+    for slot in 0..32u8 {
+        if (candidate_mask & (1u32 << slot)) == 0 {
+            continue;
+        }
+        let has_active = table.values().any(|entry| {
+            entry.fighter.kind == kind
                 && entry.variants.iter().any(|v| {
                     v.costume == slot
                         && match v.skin_mod.as_deref() {
@@ -527,554 +1225,47 @@ fn active_modded_slots_for_fighter(spec: FighterSpec, candidate_slots: &[u8]) ->
                         }
                 })
         });
-        if has_active_mod {
-            out.push(slot);
+        if has_active {
+            out_mask |= 1u32 << slot;
         }
     }
-    out
+    out_mask
 }
 
-fn pick_ditto_slot_cached(
-    spec: FighterSpec,
-    loaded_slots: &[u8],
-    modded_slots: &[u8],
-    in_match: bool,
-) -> u8 {
-    let now_ms = now_millis();
-    let Ok(mut guard) = DITTO_STATE.lock() else {
-        return modded_slots[0];
-    };
-    let state = guard.get_or_insert_with(|| DittoState {
-        rng_state: 0,
-        per_fighter: HashMap::new(),
-    });
-
-    if let Some(entry) = state.per_fighter.get_mut(&spec.kind) {
-        let same_slots = entry.slots.as_slice() == loaded_slots;
-        let still_valid = modded_slots.contains(&entry.chosen_costume);
-        let within_preload = !entry.saw_in_match
-            && now_ms.saturating_sub(entry.rolled_at_ms) < DITTO_PRELOAD_CACHE_MS;
-
-        if same_slots && still_valid && (in_match || within_preload) {
-            if in_match {
-                entry.saw_in_match = true;
-            }
-            return entry.chosen_costume;
-        }
-    }
-
-    let idx = (state.next_random() % modded_slots.len() as u64) as usize;
-    let winner = modded_slots[idx];
-
-    state.per_fighter.insert(
-        spec.kind,
-        DittoMatchCache {
-            slots: loaded_slots.to_vec(),
-            chosen_costume: winner,
-            rolled_at_ms: now_ms,
-            saw_in_match: in_match,
-        },
-    );
-
-    oi_log(&format!(
-        "DITTO [{}]: loaded={} modded={} -> RANDOM WINNER: c{:02}",
-        spec.codename,
-        format_slot_list(loaded_slots),
-        format_slot_list(modded_slots),
-        winner
-    ));
-
-    winner
-}
-
-fn resolve_item_costume(spec: FighterSpec, color_id: WorkId) -> (Option<u8>, String) {
-    let (loaded_slots, in_match, detect_desc) = detect_fighter_slots(spec, color_id);
-    if loaded_slots.is_empty() {
-        return (None, detect_desc);
-    }
-
-    if loaded_slots.len() == 1 {
-        return (Some(loaded_slots[0]), detect_desc);
-    }
-
-    let modded_slots = active_modded_slots_for_fighter(spec, &loaded_slots);
-    match modded_slots.len() {
-        0 => (
-            None,
-            format!(
-                "{} (ditto with no active mods in {})",
-                detect_desc,
-                format_slot_list(&loaded_slots)
-            ),
-        ),
-        1 => {
-            let only = modded_slots[0];
-            (
-                Some(only),
-                format!(
-                    "{} -> ditto with 1 active mod (c{:02})",
-                    detect_desc, only
-                ),
-            )
-        }
-        _ => {
-            let winner = pick_ditto_slot_cached(spec, &loaded_slots, &modded_slots, in_match);
-            (
-                Some(winner),
-                format!(
-                    "{} -> ditto random({}) = c{:02}",
-                    detect_desc,
-                    format_slot_list(&modded_slots),
-                    winner
-                ),
-            )
-        }
-    }
-}
-
-struct SkinResolver {
-    workspace_hashes: Option<HashSet<u64>>,
-    cache: HashMap<String, bool>,
-}
-
-static SKIN_RESOLVER: Mutex<Option<SkinResolver>> = Mutex::new(None);
-
-fn find_file_named(root: &str, name: &str) -> Option<PathBuf> {
-    if !Path::new(root).exists() {
+fn resolve_item_costume(spec: FighterSpec, color_id: WorkId) -> Option<u8> {
+    let (loaded_mask, in_match) = detect_fighter_slots(spec, color_id);
+    if loaded_mask == 0 {
         return None;
     }
-    for entry in WalkDir::new(root) {
-        let e = match entry {
-            Ok(x) => x,
-            Err(_) => continue,
-        };
-        if e.path().is_file() && e.file_name().to_string_lossy() == name {
-            return Some(e.path().to_path_buf());
-        }
-    }
-    None
-}
 
-fn lookup_workspace_value(content: &str, key: &str) -> Option<String> {
-    let pat = format!("\"{}\"", key);
-    let idx = content.find(&pat)?;
-    let rest = &content[idx + pat.len()..];
-    let colon = rest.find(':')?;
-    let rest2 = rest[colon + 1..].trim_start();
-    if !rest2.starts_with('"') {
-        return None;
-    }
-    let end = rest2[1..].find('"')?;
-    Some(rest2[1..1 + end].to_string())
-}
-
-fn parse_hash_array(content: &str) -> Vec<u64> {
-    let inner = content
-        .trim()
-        .trim_start_matches('[')
-        .trim_end_matches(']');
-    inner
-        .split(',')
-        .filter_map(|t| t.trim().trim_end_matches(',').parse::<u64>().ok())
-        .collect()
-}
-
-fn load_workspace_enabled_hashes() -> Option<HashSet<u64>> {
-    let ws_active_path = find_file_named(ARCROPOLIS_ROOT, "workspace")?;
-    let ws_dir = ws_active_path.parent()?;
-    let ws_name = fs::read_to_string(&ws_active_path).ok()?.trim().to_string();
-
-    let mut list_file = ws_name.clone();
-    let ws_list_path = ws_dir.join("workspace_list");
-    let list_content_opt = if ws_list_path.exists() {
-        fs::read_to_string(&ws_list_path).ok()
-    } else {
-        find_file_named(ARCROPOLIS_ROOT, "workspace_list")
-            .and_then(|p| fs::read_to_string(p).ok())
-    };
-    if let Some(list_content) = list_content_opt {
-        if let Some(v) = lookup_workspace_value(&list_content, &ws_name) {
-            list_file = v;
-        }
+    if loaded_mask.count_ones() == 1 {
+        return Some(loaded_mask.trailing_zeros() as u8);
     }
 
-    let list_path = if ws_dir.join(&list_file).exists() {
-        ws_dir.join(&list_file)
-    } else {
-        find_file_named(ARCROPOLIS_ROOT, &list_file)?
-    };
-
-    let raw = fs::read_to_string(&list_path).ok()?;
-    let hashes: HashSet<u64> = parse_hash_array(&raw).into_iter().collect();
-    oi_log(&format!(
-        "SKIN WORKSPACE: '{}' ({}) loaded with {} active hashes",
-        ws_name,
-        list_path.display(),
-        hashes.len()
-    ));
-    Some(hashes)
-}
-
-fn skin_hash_candidates(skin_mod: &str) -> Vec<(String, u64)> {
-    let clean = skin_mod.trim().trim_end_matches(&['/', '\\'][..]);
-    let name_only = clean.strip_prefix(MODS_ROOT).unwrap_or(clean);
-
-    let raw = vec![
-        format!("sd:/ultimate/mods/{}", name_only),
-        format!("ultimate/mods/{}", name_only),
-        format!("mods/{}", name_only),
-        name_only.to_string(),
-        format!("sd:/ultimate/mods/{}/", name_only),
-        format!("ultimate/mods/{}/", name_only),
-        format!("mods/{}/", name_only),
-    ];
-
-    let mut out = Vec::with_capacity(raw.len() * 2);
-    for s in raw {
-        let lower = s.to_ascii_lowercase();
-        out.push((s.clone(), hash40(&s).as_u64()));
-        if lower != s {
-            out.push((lower.clone(), hash40(&lower).as_u64()));
-        }
-    }
-    out
-}
-
-fn is_skin_mod_enabled(skin_mod: &str) -> bool {
-    let Ok(mut guard) = SKIN_RESOLVER.lock() else {
-        return false;
-    };
-
-    let resolver = guard.get_or_insert_with(|| SkinResolver {
-        workspace_hashes: load_workspace_enabled_hashes(),
-        cache: HashMap::new(),
-    });
-
-    if let Some(&cached) = resolver.cache.get(skin_mod) {
-        return cached;
-    }
-
-    let candidates = skin_hash_candidates(skin_mod);
-    let ver = get_api_version();
-    let api_ok = ver.major > 1 || (ver.major == 1 && ver.minor >= 8);
-
-    if api_ok {
-        for (cand, h) in &candidates {
-            if is_mod_enabled(hash40(cand)) {
-                oi_log(&format!(
-                    "SKIN RESOLVED: '{}' -> ACTIVE via is_mod_enabled('{}') ({:#x})",
-                    skin_mod, cand, h
-                ));
-                resolver.cache.insert(skin_mod.to_string(), true);
-                return true;
-            }
-        }
-    }
-
-    if let Some(ref ws_hashes) = resolver.workspace_hashes {
-        for (cand, h) in &candidates {
-            if ws_hashes.contains(h) {
-                oi_log(&format!(
-                    "SKIN RESOLVED: '{}' -> ACTIVE via workspace('{}') (hash {})",
-                    skin_mod, cand, h
-                ));
-                resolver.cache.insert(skin_mod.to_string(), true);
-                return true;
-            }
-        }
-    }
-
-    let ws_count = resolver
-        .workspace_hashes
-        .as_ref()
-        .map(|s| s.len())
-        .unwrap_or(0);
-    oi_log(&format!(
-        "SKIN RESOLVED: '{}' -> INACTIVE (api={}.{}, ws_hashes={})",
-        skin_mod, ver.major, ver.minor, ws_count
-    ));
-    resolver.cache.insert(skin_mod.to_string(), false);
-    false
-}
-
-struct ItemVariant {
-    costume: u8,
-    mod_name: String,
-    skin_mod: Option<String>,
-    declared_len: usize,
-    path: PathBuf,
-}
-
-struct HashEntry {
-    c00_path: String,
-    fighter: FighterSpec,
-    variants: Vec<ItemVariant>,
-}
-
-static mut VARIANT_TABLE: Option<HashMap<u64, HashEntry>> = None;
-
-fn variant_table_mut() -> &'static mut HashMap<u64, HashEntry> {
-    unsafe {
-        let table = &raw mut VARIANT_TABLE;
-        if (*table).is_none() {
-            *table = Some(HashMap::new());
-        }
-        (*table).as_mut().unwrap()
-    }
-}
-
-fn variant_table() -> Option<&'static HashMap<u64, HashEntry>> {
-    unsafe { (*(&raw const VARIANT_TABLE)).as_ref() }
-}
-
-struct ConfigEntry {
-    key: String,
-    mod_name: String,
-    costume: u8,
-    fighter: FighterSpec,
-    skin_mod: Option<String>,
-}
-
-fn parse_slot(txt: &str) -> Option<u8> {
-    let s = txt.trim();
-    if s.len() == 3 && s.starts_with('c') && s[1..].chars().all(|c| c.is_ascii_digit()) {
-        s[1..].parse::<u8>().ok()
-    } else {
-        None
-    }
-}
-
-fn load_config() -> Vec<ConfigEntry> {
-    let content = match fs::read_to_string(CONFIG_PATH) {
-        Ok(c) => c,
-        Err(e) => {
-            oi_log(&format!("CONFIG: missing config ({}): plugin disabled", e));
-            return Vec::new();
-        }
-    };
-
-    let mut out = Vec::new();
-    for (lineno, raw) in content.lines().enumerate() {
-        let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let parts: Vec<&str> = line.split(',').map(|p| p.trim()).collect();
-        if !(3..=5).contains(&parts.len()) {
-            oi_log(&format!(
-                "CONFIG WARN: line {} rejected (format: item_key,item_mod,slot[,fighter[,skin_mod]])",
-                lineno + 1
-            ));
-            continue;
-        }
-        let (key, mod_name, slot_txt) = (parts[0], parts[1], parts[2]);
-        if key.is_empty() || mod_name.is_empty() {
-            oi_log(&format!(
-                "CONFIG WARN: line {} rejected (empty item_key or mod folder)",
-                lineno + 1
-            ));
-            continue;
-        }
-
-        let fighter = if parts.len() >= 4 && !parts[3].is_empty() {
-            match find_fighter_by_name(parts[3]) {
-                Some(f) => f,
-                None => {
-                    oi_log(&format!(
-                        "CONFIG WARN: line {} rejected (unknown fighter '{}'; e.g., diddy, pacman, koopajr, link)",
-                        lineno + 1,
-                        parts[3]
-                    ));
-                    continue;
-                }
-            }
-        } else {
-            match fighter_for_item_key(key) {
-                Some(f) => f,
-                None => {
-                    oi_log(&format!(
-                        "CONFIG WARN: line {} rejected (item key '{}' has no auto-detected fighter; add 4th field, e.g.: {},{},{},diddy)",
-                        lineno + 1,
-                        key,
-                        key,
-                        mod_name,
-                        slot_txt
-                    ));
-                    continue;
-                }
-            }
-        };
-
-        let skin_mod = parts
-            .get(4)
-            .map(|s| s.trim().trim_end_matches(&['/', '\\'][..]))
-            .filter(|s| !s.is_empty())
-            .map(|s| {
-                let clean = s.strip_prefix(MODS_ROOT).unwrap_or(s);
-                let skin_path = Path::new(MODS_ROOT).join(clean);
-                if !skin_path.exists() {
-                    oi_log(&format!(
-                        "CONFIG WARN: line {} skin '{}' does not exist under {}",
-                        lineno + 1,
-                        clean,
-                        MODS_ROOT
-                    ));
-                }
-                clean.to_string()
-            });
-
-        match parse_slot(slot_txt) {
-            Some(costume) => out.push(ConfigEntry {
-                key: key.to_string(),
-                mod_name: mod_name.to_string(),
-                costume,
-                fighter,
-                skin_mod,
-            }),
-            None => oi_log(&format!(
-                "CONFIG WARN: line {} rejected (invalid slot '{}', expected cNN)",
-                lineno + 1,
-                slot_txt
-            )),
-        }
-    }
-
-    oi_log(&format!(
-        "CONFIG: {} valid entries loaded from {}",
-        out.len(),
-        CONFIG_PATH
-    ));
-    out
-}
-
-fn slot_of_rel(rel: &str) -> Option<String> {
-    rel.split('/')
-        .find(|seg| seg.len() == 3 && seg.starts_with('c') && seg[1..].chars().all(|c| c.is_ascii_digit()))
-        .map(|s| s.to_string())
-}
-
-fn c00_equivalent(rel: &str, src_slot: &str) -> String {
-    let pat = format!("/{}/", src_slot);
-    if rel.contains(&pat) {
-        rel.replacen(&pat, "/c00/", 1)
-    } else {
-        rel.replacen(src_slot, "c00", 1)
-    }
-}
-
-fn collect_entry(cfg: &ConfigEntry) {
-    let mod_root = Path::new(MODS_ROOT).join(&cfg.mod_name);
-    if !mod_root.exists() {
-        oi_log(&format!(
-            "ENTRY WARN: mod '{}' does not exist under {}, entry ignored",
-            cfg.mod_name, MODS_ROOT
-        ));
-        return;
-    }
-
-    let src_slot = format!("c{:02}", cfg.costume);
-    let logical_prefix = format!("item/{}/", cfg.key);
-    let mut found = 0usize;
-
-    for entry in WalkDir::new(&mod_root) {
-        let entry = match entry {
-            Ok(e) => e,
-            Err(_) => continue,
-        };
-        if !entry.path().is_file() {
-            continue;
-        }
-
-        let rel_raw = match entry.path().strip_prefix(&mod_root) {
-            Ok(r) => r.to_string_lossy().replace('\\', "/"),
-            Err(_) => continue,
-        };
-
-        if !rel_raw.starts_with(&logical_prefix) {
-            continue;
-        }
-        if slot_of_rel(&rel_raw).as_deref() != Some(src_slot.as_str()) {
-            continue;
-        }
-
-        let c00_path = c00_equivalent(&rel_raw, &src_slot);
-        let hash = hash40(&c00_path).as_u64();
-
-        let declared_len = match fs::metadata(entry.path()) {
-            Ok(m) => m.len() as usize,
-            Err(e) => {
-                oi_log(&format!(
-                    "ENTRY WARN: failed to read metadata for {}: {}",
-                    entry.path().display(),
-                    e
-                ));
-                continue;
-            }
-        };
-
-        let table = variant_table_mut();
-        let hash_entry = table.entry(hash).or_insert_with(|| HashEntry {
-            c00_path: c00_path.clone(),
-            fighter: cfg.fighter,
-            variants: Vec::new(),
-        });
-
-        if hash_entry
-            .variants
-            .iter()
-            .any(|v| v.costume == cfg.costume && v.skin_mod == cfg.skin_mod)
-        {
-            oi_log(&format!(
-                "ENTRY WARN: duplicate variant for '{}' (slot c{:02}, skin='{}') (keeping first)",
-                c00_path,
-                cfg.costume,
-                cfg.skin_mod.as_deref().unwrap_or("<none>")
-            ));
-            continue;
-        }
-
-        hash_entry.variants.push(ItemVariant {
-            costume: cfg.costume,
-            mod_name: cfg.mod_name.clone(),
-            skin_mod: cfg.skin_mod.clone(),
-            declared_len,
-            path: entry.path().to_path_buf(),
-        });
-        found += 1;
-
-        oi_log(&format!(
-            "VARIANT '{}' '{:#x}' ('{}') c{:02} skin='{}' -> {} ({} bytes)",
-            cfg.fighter.codename,
-            hash,
-            c00_path,
-            cfg.costume,
-            cfg.skin_mod.as_deref().unwrap_or("*"),
-            entry.path().display(),
-            declared_len
-        ));
-    }
-
-    if found == 0 {
-        oi_log(&format!(
-            "ENTRY WARN: entry '{}' produced no files (mod '{}' with slot '{}'?)",
-            cfg.key, cfg.mod_name, src_slot
-        ));
+    let modded_mask = active_modded_slots_mask(spec.kind, loaded_mask);
+    match modded_mask.count_ones() {
+        0 => None,
+        1 => Some(modded_mask.trailing_zeros() as u8),
+        _ => Some(pick_ditto_slot_cached(
+            spec,
+            loaded_mask,
+            modded_mask,
+            in_match,
+        )),
     }
 }
 
 fn select_variant_for_costume<'a>(
     variants: &'a [ItemVariant],
     costume: u8,
-) -> (Option<&'a ItemVariant>, Vec<&'a str>) {
-    let mut checked_skins = Vec::new();
+) -> Option<&'a ItemVariant> {
     let mut generic_fallback: Option<&'a ItemVariant> = None;
 
     for v in variants.iter().filter(|v| v.costume == costume) {
         match v.skin_mod.as_deref() {
             Some(skin) => {
-                checked_skins.push(skin);
                 if is_skin_mod_enabled(skin) {
-                    return (Some(v), checked_skins);
+                    return Some(v);
                 }
             }
             None => {
@@ -1085,10 +1276,8 @@ fn select_variant_for_costume<'a>(
         }
     }
 
-    (generic_fallback, checked_skins)
+    generic_fallback
 }
-
-static CALLBACK_SEQ: AtomicU64 = AtomicU64::new(0);
 
 extern "C" fn item_file_callback(
     hash: u64,
@@ -1096,162 +1285,176 @@ extern "C" fn item_file_callback(
     len: usize,
     out_written: &mut usize,
 ) -> bool {
+    #[cfg(feature = "debug-log")]
     let seq = CALLBACK_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
 
     let Some(entry) = variant_table().and_then(|t| t.get(&hash)) else {
-        oi_log(&format!("CALLBACK #{}: hash {:#x} not registered", seq, hash));
+        oi_log!("CALLBACK #{}: hash {:#x} not registered", seq, hash);
         *out_written = 0;
         return false;
     };
 
     let color_id = color_work_id();
-    let (costume_opt, diag_info) = resolve_item_costume(entry.fighter, color_id);
-
-    let Some(costume) = costume_opt else {
-        oi_log(&format!(
-            "CALLBACK #{}: hash {:#x} -> unresolved owner ({}), falling back to vanilla",
-            seq, hash, diag_info
-        ));
+    let Some(costume) = resolve_item_costume(entry.fighter, color_id) else {
+        oi_log!(
+            "CALLBACK #{}: hash {:#x} [{}] unresolved owner -> vanilla",
+            seq,
+            hash,
+            entry.fighter.codename
+        );
         *out_written = 0;
         return false;
     };
 
-    let (chosen_opt, checked_skins) = select_variant_for_costume(&entry.variants, costume);
-    let Some(chosen) = chosen_opt else {
-        if checked_skins.is_empty() {
-            oi_log(&format!(
-                "CALLBACK #{}: hash {:#x} -> {} no mod for c{:02}, falling back to vanilla",
-                seq, hash, diag_info, costume
-            ));
-        } else {
-            oi_log(&format!(
-                "CALLBACK #{}: hash {:#x} -> {} c{:02} no active skin among [{}], falling back to vanilla",
-                seq,
-                hash,
-                diag_info,
-                costume,
-                checked_skins.join(", ")
-            ));
-        }
+    let Some(chosen) = select_variant_for_costume(&entry.variants, costume) else {
+        oi_log!(
+            "CALLBACK #{}: hash {:#x} [{} c{:02}] no active variant -> vanilla",
+            seq,
+            hash,
+            entry.fighter.codename,
+            costume
+        );
         *out_written = 0;
         return false;
     };
 
-    match fs::read(&chosen.path) {
-        Ok(data) => {
-            if data.len() > len {
-                oi_log(&format!(
-                    "CALLBACK #{}: INSUFFICIENT BUFFER requested {} < file {} for {}",
-                    seq,
-                    len,
-                    data.len(),
-                    chosen.path.display()
-                ));
-                *out_written = 0;
-                return false;
-            }
-            unsafe {
-                std::ptr::copy_nonoverlapping(data.as_ptr(), out_buf, data.len());
-            }
-            *out_written = data.len();
-
-            oi_log(&format!(
-                "CALLBACK #{}: hash {:#x} [{} c{:02} | skin={} | {}] -> {} (buf: {} / decl: {} / served: {} bytes)",
+    let mut file = match fs::File::open(&chosen.path) {
+        Ok(f) => f,
+        Err(_e) => {
+            oi_log!(
+                "CALLBACK #{}: ERROR opening {}: {}",
                 seq,
-                hash,
-                entry.fighter.codename,
-                costume,
-                chosen.skin_mod.as_deref().unwrap_or("*"),
-                chosen.mod_name,
                 chosen.path.display(),
-                len,
-                chosen.declared_len,
-                data.len()
-            ));
-            true
+                _e
+            );
+            *out_written = 0;
+            return false;
         }
-        Err(e) => {
-            oi_log(&format!(
+    };
+
+    let file_len = match file.metadata() {
+        Ok(m) => m.len() as usize,
+        Err(_e) => {
+            oi_log!(
+                "CALLBACK #{}: ERROR metadata {}: {}",
+                seq,
+                chosen.path.display(),
+                _e
+            );
+            *out_written = 0;
+            return false;
+        }
+    };
+
+    if file_len > len {
+        oi_log!(
+            "CALLBACK #{}: INSUFFICIENT BUFFER requested {} < file {} for {}",
+            seq,
+            len,
+            file_len,
+            chosen.path.display()
+        );
+        *out_written = 0;
+        return false;
+    }
+
+    if file_len > 0 {
+        let out_slice = unsafe { std::slice::from_raw_parts_mut(out_buf, file_len) };
+        if let Err(_e) = file.read_exact(out_slice) {
+            oi_log!(
                 "CALLBACK #{}: ERROR reading {}: {}",
                 seq,
                 chosen.path.display(),
-                e
-            ));
+                _e
+            );
             *out_written = 0;
-            false
+            return false;
         }
     }
+
+    *out_written = file_len;
+    oi_log!(
+        "CALLBACK #{}: hash {:#x} [{} c{:02} | skin={} | {}] -> {} ({} bytes)",
+        seq,
+        hash,
+        entry.fighter.codename,
+        costume,
+        chosen.skin_mod.as_deref().unwrap_or("*"),
+        chosen.mod_name,
+        chosen.path.display(),
+        file_len
+    );
+    true
 }
 
 fn init_one_slot_items() {
-    oi_log("==================== ONE-SLOT-ITEMS START ====================");
+    oi_log!("==================== ONE-SLOT-ITEMS START ====================");
 
-    let entries = load_config();
+    let mut entries = load_config();
+    discover_enabled_mods(&mut entries);
+
     if entries.is_empty() {
-        oi_log("ITEM INIT: no valid entries found, no callbacks registered");
+        oi_log!("INIT: no entries configured or auto-discovered");
     }
 
     for cfg in &entries {
         collect_entry(cfg);
     }
 
+    init_probe_table();
+
+    #[cfg(feature = "debug-log")]
     let mut registered = 0usize;
+
     if let Some(table) = variant_table() {
-        for (hash, entry) in table.iter() {
-            let max_len = entry
-                .variants
-                .iter()
-                .map(|v| v.declared_len)
-                .max()
-                .unwrap_or(0);
-            if max_len == 0 {
+        for (_hash, entry) in table.iter() {
+            if entry.max_len == 0 {
                 continue;
             }
-            let h40 = hash40(&entry.c00_path);
-            register_callback(h40, max_len, item_file_callback);
-            registered += 1;
+            register_callback(entry.h40.clone(), entry.max_len, item_file_callback);
 
-            let slots: Vec<String> = entry
-                .variants
-                .iter()
-                .map(|v| match v.skin_mod.as_deref() {
-                    Some(skin) => format!("c{:02}({})", v.costume, skin),
-                    None => format!("c{:02}", v.costume),
-                })
-                .collect();
-            oi_log(&format!(
-                "REGISTERED '{}' '{:#x}' ('{}') variants=[{}] max_len={} bytes",
-                entry.fighter.codename,
-                hash,
-                entry.c00_path,
-                slots.join(","),
-                max_len
-            ));
+            #[cfg(feature = "debug-log")]
+            {
+                registered += 1;
+                let slots: Vec<String> = entry
+                    .variants
+                    .iter()
+                    .map(|v| match v.skin_mod.as_deref() {
+                        Some(skin) => format!("c{:02}({})", v.costume, skin),
+                        None => format!("c{:02}", v.costume),
+                    })
+                    .collect();
+                oi_log!(
+                    "REGISTERED '{}' '{:#x}' ('{}') variants=[{}] max_len={} bytes",
+                    entry.fighter.codename,
+                    _hash,
+                    entry.c00_path,
+                    slots.join(","),
+                    entry.max_len
+                );
+            }
         }
     }
 
-    oi_log(&format!(
-        "SUMMARY: {} hashes registered with callbacks. Source ITEM mods must remain DISABLED in your mod manager.",
-        registered
-    ));
-
-    oi_log("==================== ONE-SLOT-ITEMS READY ====================");
+    oi_log!("SUMMARY: {} hashes registered with callbacks", registered);
+    oi_log!("==================== ONE-SLOT-ITEMS READY ====================");
 }
 
 #[skyline::main(name = "one-slot-items")]
 pub fn main() {
+    #[cfg(feature = "debug-log")]
     reset_log();
+
     init_one_slot_items();
 
     #[cfg(feature = "fighter-diag")]
     diag::start();
 }
 
-// OPTIONAL DIAGNOSTICS
-
 #[cfg(feature = "fighter-diag")]
 pub mod diag {
-    use crate::{color_work_id, oi_log, resolve_fighter_costume, FIGHTERS};
+    use crate::fighters::{format_mask, FIGHTERS};
+    use crate::{color_work_id, detect_fighter_slots};
 
     use smash::app::FighterManager;
 
@@ -1259,7 +1462,6 @@ pub mod diag {
     use std::time::Duration;
 
     const POLL_MS: u64 = 1000;
-
     static DIAG_STARTED: AtomicBool = AtomicBool::new(false);
 
     pub fn start() {
@@ -1272,27 +1474,31 @@ pub mod diag {
     fn diag_loop() {
         let color_id = color_work_id();
         std::thread::sleep(Duration::from_secs(5));
-        oi_log("DIAG: diagnostic thread started (1s polling)");
+        oi_log!("DIAG: diagnostic thread started (1s polling)");
 
-        let mut last_states: Vec<Option<u8>> = vec![None; FIGHTERS.len()];
+        let mut last_masks: Vec<u32> = vec![0; FIGHTERS.len()];
 
         loop {
             std::thread::sleep(Duration::from_millis(POLL_MS));
 
             let Some(fm) = FighterManager::instance() else {
-                last_states.fill(None);
+                last_masks.fill(0);
                 continue;
             };
             if fm.entry_count() == 0 || !fm.is_ready_go() {
-                last_states.fill(None);
+                last_masks.fill(0);
                 continue;
             }
 
             for (idx, spec) in FIGHTERS.iter().enumerate() {
-                let (costume_opt, info) = resolve_fighter_costume(*spec, color_id);
-                if costume_opt != last_states[idx] {
-                    last_states[idx] = costume_opt;
-                    oi_log(&format!("DIAG: state changed -> {}", info));
+                let (mask, _) = detect_fighter_slots(*spec, color_id);
+                if mask != last_masks[idx] {
+                    last_masks[idx] = mask;
+                    oi_log!(
+                        "DIAG: [{}] slots={}",
+                        spec.codename,
+                        format_mask(mask)
+                    );
                 }
             }
         }
