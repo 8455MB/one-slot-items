@@ -1,6 +1,6 @@
 [package]
 name = "one-slot-items"
-version = "0.1.0"
+version = "0.2.0"
 authors = ["8455MB"]
 edition = "2018"
 license = "LicenseRef-All-Rights-Reserved"
@@ -24,7 +24,8 @@ git = "https://github.com/blu-dev/smash-rs.git"
 zerocopy = "=0.7.34"
 
 [features]
-fighter-diag = []
+debug-log = []
+fighter-diag = ["debug-log"]
 
 [profile.dev]
 panic = "abort"
