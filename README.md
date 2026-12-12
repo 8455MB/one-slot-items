@@ -1,4 +1,4 @@
-# one-slot-items
+## ONE-SLOT-ITEMS
 
 [![Release](https://img.shields.io/github/v/release/8455MB/one-slot-items?style=for-the-badge)](https://github.com/8455MB/one-slot-items/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/8455MB/one-slot-items/total?style=for-the-badge)](https://github.com/8455MB/one-slot-items/releases)
