@@ -9,7 +9,9 @@ use std::io::Read;
 use std::path::PathBuf;
 
 #[cfg(feature = "debug-log")]
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(feature = "debug-log")]
+use std::sync::Mutex;
 
 use arcropolis_api::*;
 use smash::app::fighter;
@@ -60,13 +62,98 @@ macro_rules! oi_log {
 }
 
 // ============================================================================
-// Fighter catalog & precomputed probe hashes
+// Fighter catalog, 256-bit slot mask & precomputed probe hashes
 // ============================================================================
 
 mod fighters {
     use arcropolis_api::{hash40, Hash40};
 
     pub(crate) const MAX_FIGHTER_KINDS: usize = 128;
+
+    #[derive(Copy, Clone, Eq, PartialEq, Default)]
+    pub(crate) struct SlotMask([u64; 4]);
+
+    impl SlotMask {
+        pub const EMPTY: SlotMask = SlotMask([0; 4]);
+
+        #[inline]
+        pub fn set(&mut self, slot: u8) {
+            self.0[(slot as usize) >> 6] |= 1u64 << (slot & 63);
+        }
+
+        #[inline]
+        pub fn contains(self, slot: u8) -> bool {
+            (self.0[(slot as usize) >> 6] & (1u64 << (slot & 63))) != 0
+        }
+
+        #[inline]
+        pub fn is_empty(self) -> bool {
+            self.0 == [0; 4]
+        }
+
+        #[inline]
+        pub fn count_ones(self) -> u32 {
+            self.0[0].count_ones()
+                + self.0[1].count_ones()
+                + self.0[2].count_ones()
+                + self.0[3].count_ones()
+        }
+
+        #[inline]
+        pub fn first_set(self) -> Option<u8> {
+            for (i, &w) in self.0.iter().enumerate() {
+                if w != 0 {
+                    return Some((i as u8) * 64 + w.trailing_zeros() as u8);
+                }
+            }
+            None
+        }
+
+        pub fn nth_set(self, mut target_idx: u32) -> u8 {
+            for (i, &w) in self.0.iter().enumerate() {
+                let ones = w.count_ones();
+                if target_idx < ones {
+                    let mut cur = w;
+                    while target_idx > 0 {
+                        cur &= cur - 1;
+                        target_idx -= 1;
+                    }
+                    return (i as u8) * 64 + cur.trailing_zeros() as u8;
+                }
+                target_idx -= ones;
+            }
+            self.first_set().unwrap_or(0)
+        }
+
+        pub fn iter(self) -> SlotMaskIter {
+            SlotMaskIter {
+                words: self.0,
+                word_idx: 0,
+            }
+        }
+    }
+
+    pub(crate) struct SlotMaskIter {
+        words: [u64; 4],
+        word_idx: usize,
+    }
+
+    impl Iterator for SlotMaskIter {
+        type Item = u8;
+
+        fn next(&mut self) -> Option<u8> {
+            while self.word_idx < 4 {
+                let w = self.words[self.word_idx];
+                if w != 0 {
+                    let bit = w.trailing_zeros() as u8;
+                    self.words[self.word_idx] = w & (w - 1);
+                    return Some((self.word_idx as u8) * 64 + bit);
+                }
+                self.word_idx += 1;
+            }
+            None
+        }
+    }
 
     #[derive(Copy, Clone, Eq, PartialEq)]
     pub(crate) struct FighterSpec {
@@ -184,12 +271,22 @@ mod fighters {
         fspec("trail", 0x5D),
     ];
 
+    pub(crate) struct ExtraSlotProbe {
+        pub slot: u8,
+        pub body: [Hash40; 3],
+        pub chara3: Hash40,
+        pub chara3_alt: Option<Hash40>,
+        pub chara4: Hash40,
+        pub chara4_alt: Option<Hash40>,
+    }
+
     pub(crate) struct ProbeHashes {
         pub body: [[Hash40; 3]; 8],
         pub chara3: [Hash40; 8],
         pub chara3_alt: Option<[Hash40; 8]>,
         pub chara4: [Hash40; 8],
         pub chara4_alt: Option<[Hash40; 8]>,
+        pub extra: Vec<ExtraSlotProbe>,
     }
 
     fn make_body_hashes(codename: &str, slot: u8) -> [Hash40; 3] {
@@ -200,20 +297,44 @@ mod fighters {
         ]
     }
 
+    fn make_ui_hash(prefix: &str, codename: &str, slot: u8) -> Hash40 {
+        hash40(&format!(
+            "ui/replace/chara/{}/{}_{}_{:02}.bntx",
+            prefix, prefix, codename, slot
+        ))
+    }
+
     fn make_ui_hashes(prefix: &str, codename: &str) -> [Hash40; 8] {
         [
-            hash40(&format!("ui/replace/chara/{}/{}_{}_00.bntx", prefix, prefix, codename)),
-            hash40(&format!("ui/replace/chara/{}/{}_{}_01.bntx", prefix, prefix, codename)),
-            hash40(&format!("ui/replace/chara/{}/{}_{}_02.bntx", prefix, prefix, codename)),
-            hash40(&format!("ui/replace/chara/{}/{}_{}_03.bntx", prefix, prefix, codename)),
-            hash40(&format!("ui/replace/chara/{}/{}_{}_04.bntx", prefix, prefix, codename)),
-            hash40(&format!("ui/replace/chara/{}/{}_{}_05.bntx", prefix, prefix, codename)),
-            hash40(&format!("ui/replace/chara/{}/{}_{}_06.bntx", prefix, prefix, codename)),
-            hash40(&format!("ui/replace/chara/{}/{}_{}_07.bntx", prefix, prefix, codename)),
+            make_ui_hash(prefix, codename, 0),
+            make_ui_hash(prefix, codename, 1),
+            make_ui_hash(prefix, codename, 2),
+            make_ui_hash(prefix, codename, 3),
+            make_ui_hash(prefix, codename, 4),
+            make_ui_hash(prefix, codename, 5),
+            make_ui_hash(prefix, codename, 6),
+            make_ui_hash(prefix, codename, 7),
         ]
     }
 
-    pub(crate) fn build_probe_hashes(spec: FighterSpec) -> ProbeHashes {
+    pub(crate) fn build_probe_hashes(spec: FighterSpec, extra_slots: &[u8]) -> ProbeHashes {
+        let extra = extra_slots
+            .iter()
+            .copied()
+            .map(|slot| ExtraSlotProbe {
+                slot,
+                body: make_body_hashes(spec.codename, slot),
+                chara3: make_ui_hash("chara_3", spec.codename, slot),
+                chara3_alt: spec
+                    .ui_codename
+                    .map(|alt| make_ui_hash("chara_3", alt, slot)),
+                chara4: make_ui_hash("chara_4", spec.codename, slot),
+                chara4_alt: spec
+                    .ui_codename
+                    .map(|alt| make_ui_hash("chara_4", alt, slot)),
+            })
+            .collect();
+
         ProbeHashes {
             body: [
                 make_body_hashes(spec.codename, 0),
@@ -229,6 +350,7 @@ mod fighters {
             chara3_alt: spec.ui_codename.map(|alt| make_ui_hashes("chara_3", alt)),
             chara4: make_ui_hashes("chara_4", spec.codename),
             chara4_alt: spec.ui_codename.map(|alt| make_ui_hashes("chara_4", alt)),
+            extra,
         }
     }
 
@@ -334,11 +456,8 @@ mod fighters {
     }
 
     #[cfg(feature = "debug-log")]
-    pub(crate) fn format_mask(mask: u32) -> String {
-        let names: Vec<String> = (0..32u8)
-            .filter(|&c| (mask & (1u32 << c)) != 0)
-            .map(|c| format!("c{:02}", c))
-            .collect();
+    pub(crate) fn format_mask(mask: SlotMask) -> String {
+        let names: Vec<String> = mask.iter().map(|c| format!("c{:02}", c)).collect();
         format!("[{}]", names.join(","))
     }
 }
@@ -352,7 +471,7 @@ mod ditto {
     use std::sync::Mutex;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use super::fighters::FighterSpec;
+    use super::fighters::{FighterSpec, SlotMask};
 
     #[cfg(feature = "debug-log")]
     use super::fighters::format_mask;
@@ -360,7 +479,7 @@ mod ditto {
     const DITTO_PRELOAD_CACHE_MS: u128 = 4_000;
 
     struct DittoMatchCache {
-        slots_mask: u32,
+        slots_mask: SlotMask,
         chosen_costume: u8,
         rolled_at_ms: u128,
         saw_in_match: bool,
@@ -404,28 +523,15 @@ mod ditto {
             .unwrap_or(0)
     }
 
-    fn nth_set_bit(mask: u32, target_idx: u32) -> u8 {
-        let mut seen = 0u32;
-        for bit in 0..32u8 {
-            if (mask & (1u32 << bit)) != 0 {
-                if seen == target_idx {
-                    return bit;
-                }
-                seen += 1;
-            }
-        }
-        mask.trailing_zeros() as u8
-    }
-
     pub(crate) fn pick_ditto_slot_cached(
         spec: FighterSpec,
-        loaded_mask: u32,
-        modded_mask: u32,
+        loaded_mask: SlotMask,
+        modded_mask: SlotMask,
         in_match: bool,
     ) -> u8 {
         let now_ms = now_millis();
         let Ok(mut guard) = DITTO_STATE.lock() else {
-            return modded_mask.trailing_zeros() as u8;
+            return modded_mask.first_set().unwrap_or(0);
         };
         let state = guard.get_or_insert_with(|| DittoState {
             rng_state: 0,
@@ -434,7 +540,7 @@ mod ditto {
 
         if let Some(entry) = state.per_fighter.get_mut(&spec.kind) {
             let same_slots = entry.slots_mask == loaded_mask;
-            let still_valid = (modded_mask & (1u32 << entry.chosen_costume)) != 0;
+            let still_valid = modded_mask.contains(entry.chosen_costume);
             let within_preload = !entry.saw_in_match
                 && now_ms.saturating_sub(entry.rolled_at_ms) < DITTO_PRELOAD_CACHE_MS;
 
@@ -448,7 +554,7 @@ mod ditto {
 
         let count = modded_mask.count_ones();
         let idx = (state.next_random() % count as u64) as u32;
-        let winner = nth_set_bit(modded_mask, idx);
+        let winner = modded_mask.nth_set(idx);
 
         state.per_fighter.insert(
             spec.kind,
@@ -655,13 +761,18 @@ mod config {
         false
     }
 
+    /// Parses costume slots `c00`–`c99` and `c100`–`c255`.
     fn parse_slot(txt: &str) -> Option<u8> {
         let s = txt.trim();
-        if s.len() == 3 && s.starts_with('c') && s[1..].chars().all(|c| c.is_ascii_digit()) {
-            s[1..].parse::<u8>().ok()
-        } else {
-            None
+        let digits = s.strip_prefix('c')?;
+        if !(2..=3).contains(&digits.len()) || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
         }
+        let val = digits.parse::<u8>().ok()?;
+        if digits.len() == 3 && val < 100 {
+            return None;
+        }
+        Some(val)
     }
 
     pub(crate) fn load_config() -> Vec<ConfigEntry> {
@@ -839,7 +950,7 @@ mod config {
                     let rel_str = rel.to_string_lossy().replace('\\', "/");
                     if let Some(slot_tok) = slot_of_rel(&rel_str) {
                         if let Some(c) = parse_slot(&slot_tok) {
-                            if (1..=7).contains(&c) {
+                            if c >= 1 {
                                 discovered_slots.insert(c);
                             }
                         }
@@ -869,11 +980,16 @@ mod config {
     }
 
     fn slot_of_rel(rel: &str) -> Option<String> {
-        rel.split('/')
-            .find(|seg| {
-                seg.len() == 3 && seg.starts_with('c') && seg[1..].chars().all(|c| c.is_ascii_digit())
-            })
-            .map(|s| s.to_string())
+        let mut parts = rel.split('/').peekable();
+        while let Some(seg) = parts.next() {
+            if parts.peek().is_none() {
+                break;
+            }
+            if parse_slot(seg).is_some() {
+                return Some(seg.to_string());
+            }
+        }
+        None
     }
 
     fn c00_equivalent(rel: &str, src_slot: &str) -> String {
@@ -990,7 +1106,9 @@ mod config {
 
 use config::{collect_entry, discover_enabled_mods, is_skin_mod_enabled, load_config};
 use ditto::pick_ditto_slot_cached;
-use fighters::{build_probe_hashes, FighterSpec, ProbeHashes, MAX_FIGHTER_KINDS};
+use fighters::{
+    build_probe_hashes, ExtraSlotProbe, FighterSpec, ProbeHashes, SlotMask, MAX_FIGHTER_KINDS,
+};
 
 #[cfg(feature = "debug-log")]
 use fighters::format_mask;
@@ -1046,15 +1164,26 @@ fn init_probe_table() {
         table.push(None);
     }
 
+    let mut fighter_map: HashMap<i32, (FighterSpec, SlotMask)> = HashMap::new();
     if let Some(variants) = variant_table() {
         for entry in variants.values() {
-            if entry.fighter.kind >= 0 {
-                let idx = entry.fighter.kind as usize;
-                if idx < MAX_FIGHTER_KINDS && table[idx].is_none() {
-                    table[idx] = Some(build_probe_hashes(entry.fighter));
+            if entry.fighter.kind < 0 || (entry.fighter.kind as usize) >= MAX_FIGHTER_KINDS {
+                continue;
+            }
+            let (_, extra_mask) = fighter_map
+                .entry(entry.fighter.kind)
+                .or_insert((entry.fighter, SlotMask::EMPTY));
+            for v in &entry.variants {
+                if v.costume >= 8 {
+                    extra_mask.set(v.costume);
                 }
             }
         }
+    }
+
+    for (kind, (spec, extra_mask)) in fighter_map {
+        let extra_slots: Vec<u8> = extra_mask.iter().collect();
+        table[kind as usize] = Some(build_probe_hashes(spec, &extra_slots));
     }
 
     unsafe {
@@ -1075,9 +1204,15 @@ fn get_probe_hashes(kind: i32) -> Option<&'static ProbeHashes> {
 }
 
 #[cfg(feature = "debug-log")]
-const ATOMIC_UNSET: AtomicU32 = AtomicU32::new(u32::MAX);
+#[derive(Copy, Clone, Eq, PartialEq)]
+struct LastProbe {
+    chara4: SlotMask,
+    chara3: SlotMask,
+    body: SlotMask,
+}
+
 #[cfg(feature = "debug-log")]
-static LAST_PROBE_MASKS: [AtomicU32; MAX_FIGHTER_KINDS] = [ATOMIC_UNSET; MAX_FIGHTER_KINDS];
+static LAST_PROBE_MASKS: Mutex<Option<HashMap<i32, LastProbe>>> = Mutex::new(None);
 
 #[cfg(feature = "debug-log")]
 static CALLBACK_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -1089,8 +1224,16 @@ fn color_work_id() -> WorkId {
     WorkId::try_from(raw_color_id).expect("Invalid COLOR WorkId")
 }
 
-fn probe_mask(primary: &[Hash40; 8], alt: Option<&[Hash40; 8]>) -> u32 {
-    let mut mask = 0u32;
+fn probe_mask<F>(
+    primary: &[Hash40; 8],
+    alt: Option<&[Hash40; 8]>,
+    extra: &[ExtraSlotProbe],
+    pick_extra: F,
+) -> SlotMask
+where
+    F: Fn(&ExtraSlotProbe) -> (Hash40, Option<Hash40>),
+{
+    let mut mask = SlotMask::EMPTY;
     for c in 0..8usize {
         let mut hit = is_file_loaded(primary[c].clone());
         if !hit {
@@ -1099,42 +1242,86 @@ fn probe_mask(primary: &[Hash40; 8], alt: Option<&[Hash40; 8]>) -> u32 {
             }
         }
         if hit {
-            mask |= 1u32 << c;
+            mask.set(c as u8);
+        }
+    }
+    for e in extra {
+        let (p, a) = pick_extra(e);
+        let mut hit = is_file_loaded(p);
+        if !hit {
+            if let Some(alt_h) = a {
+                hit = is_file_loaded(alt_h);
+            }
+        }
+        if hit {
+            mask.set(e.slot);
         }
     }
     mask
 }
 
-fn probe_body_mask(body: &[[Hash40; 3]; 8]) -> u32 {
-    let mut mask = 0u32;
+fn probe_body_mask(body: &[[Hash40; 3]; 8], extra: &[ExtraSlotProbe]) -> SlotMask {
+    let mut mask = SlotMask::EMPTY;
     for c in 0..8usize {
         if is_file_loaded(body[c][0].clone())
             || is_file_loaded(body[c][1].clone())
             || is_file_loaded(body[c][2].clone())
         {
-            mask |= 1u32 << c;
+            mask.set(c as u8);
+        }
+    }
+    for e in extra {
+        if is_file_loaded(e.body[0].clone())
+            || is_file_loaded(e.body[1].clone())
+            || is_file_loaded(e.body[2].clone())
+        {
+            mask.set(e.slot);
         }
     }
     mask
 }
 
-fn probe_fighter_loaded_slots(spec: FighterSpec) -> u32 {
+fn probe_fighter_loaded_slots(spec: FighterSpec) -> SlotMask {
     let Some(probe) = get_probe_hashes(spec.kind) else {
-        return 0;
+        return SlotMask::EMPTY;
     };
 
     #[cfg(feature = "debug-log")]
     {
-        let chara4_mask = probe_mask(&probe.chara4, probe.chara4_alt.as_ref());
-        let chara3_mask = probe_mask(&probe.chara3, probe.chara3_alt.as_ref());
-        let body_mask = probe_body_mask(&probe.body);
+        let chara4_mask = probe_mask(
+            &probe.chara4,
+            probe.chara4_alt.as_ref(),
+            &probe.extra,
+            |e| (e.chara4.clone(), e.chara4_alt.clone()),
+        );
+        let chara3_mask = probe_mask(
+            &probe.chara3,
+            probe.chara3_alt.as_ref(),
+            &probe.extra,
+            |e| (e.chara3.clone(), e.chara3_alt.clone()),
+        );
+        let body_mask = probe_body_mask(&probe.body, &probe.extra);
 
-        let packed = (body_mask & 0xFF)
-            | ((chara3_mask & 0xFF) << 8)
-            | ((chara4_mask & 0xFF) << 16);
-        let idx = spec.kind as usize;
-        if idx < MAX_FIGHTER_KINDS && LAST_PROBE_MASKS[idx].swap(packed, Ordering::Relaxed) != packed
-        {
+        let current = LastProbe {
+            chara4: chara4_mask,
+            chara3: chara3_mask,
+            body: body_mask,
+        };
+        let should_log = LAST_PROBE_MASKS
+            .lock()
+            .ok()
+            .map(|mut guard| {
+                let map = guard.get_or_insert_with(HashMap::new);
+                if map.get(&spec.kind) != Some(&current) {
+                    map.insert(spec.kind, current);
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false);
+
+        if should_log {
             oi_log!(
                 "PROBE FILE_LOADED [{}]: chara4={} chara3={} body={}",
                 spec.codename,
@@ -1144,9 +1331,9 @@ fn probe_fighter_loaded_slots(spec: FighterSpec) -> u32 {
             );
         }
 
-        if chara4_mask != 0 {
+        if !chara4_mask.is_empty() {
             chara4_mask
-        } else if chara3_mask != 0 {
+        } else if !chara3_mask.is_empty() {
             chara3_mask
         } else {
             body_mask
@@ -1155,22 +1342,32 @@ fn probe_fighter_loaded_slots(spec: FighterSpec) -> u32 {
 
     #[cfg(not(feature = "debug-log"))]
     {
-        let chara4_mask = probe_mask(&probe.chara4, probe.chara4_alt.as_ref());
-        if chara4_mask != 0 {
+        let chara4_mask = probe_mask(
+            &probe.chara4,
+            probe.chara4_alt.as_ref(),
+            &probe.extra,
+            |e| (e.chara4.clone(), e.chara4_alt.clone()),
+        );
+        if !chara4_mask.is_empty() {
             return chara4_mask;
         }
-        let chara3_mask = probe_mask(&probe.chara3, probe.chara3_alt.as_ref());
-        if chara3_mask != 0 {
+        let chara3_mask = probe_mask(
+            &probe.chara3,
+            probe.chara3_alt.as_ref(),
+            &probe.extra,
+            |e| (e.chara3.clone(), e.chara3_alt.clone()),
+        );
+        if !chara3_mask.is_empty() {
             return chara3_mask;
         }
-        probe_body_mask(&probe.body)
+        probe_body_mask(&probe.body, &probe.extra)
     }
 }
 
-/// Detects all loaded costume slots for a fighter as a bitmask (`(slot_mask, in_match)`).
-fn detect_fighter_slots(spec: FighterSpec, color_id: WorkId) -> (u32, bool) {
+/// Detects all loaded costume slots (c00–c255) for a fighter as a 256-bit mask.
+fn detect_fighter_slots(spec: FighterSpec, color_id: WorkId) -> (SlotMask, bool) {
     let mut in_match = false;
-    let mut live_mask = 0u32;
+    let mut live_mask = SlotMask::EMPTY;
 
     if let Some(fm) = FighterManager::instance() {
         let count = fm.entry_count();
@@ -1193,28 +1390,25 @@ fn detect_fighter_slots(spec: FighterSpec, color_id: WorkId) -> (u32, bool) {
                 continue;
             }
             let color = work.get_int(color_id);
-            if (0..32).contains(&color) {
-                live_mask |= 1u32 << (color as u32);
+            if (0..=255).contains(&color) {
+                live_mask.set(color as u8);
             }
         }
     }
 
-    if live_mask != 0 {
+    if !live_mask.is_empty() {
         return (live_mask, in_match);
     }
 
     (probe_fighter_loaded_slots(spec), in_match)
 }
 
-fn active_modded_slots_mask(kind: i32, candidate_mask: u32) -> u32 {
+fn active_modded_slots_mask(kind: i32, candidate_mask: SlotMask) -> SlotMask {
     let Some(table) = variant_table() else {
-        return 0;
+        return SlotMask::EMPTY;
     };
-    let mut out_mask = 0u32;
-    for slot in 0..32u8 {
-        if (candidate_mask & (1u32 << slot)) == 0 {
-            continue;
-        }
+    let mut out_mask = SlotMask::EMPTY;
+    for slot in candidate_mask.iter() {
         let has_active = table.values().any(|entry| {
             entry.fighter.kind == kind
                 && entry.variants.iter().any(|v| {
@@ -1226,7 +1420,7 @@ fn active_modded_slots_mask(kind: i32, candidate_mask: u32) -> u32 {
                 })
         });
         if has_active {
-            out_mask |= 1u32 << slot;
+            out_mask.set(slot);
         }
     }
     out_mask
@@ -1234,18 +1428,18 @@ fn active_modded_slots_mask(kind: i32, candidate_mask: u32) -> u32 {
 
 fn resolve_item_costume(spec: FighterSpec, color_id: WorkId) -> Option<u8> {
     let (loaded_mask, in_match) = detect_fighter_slots(spec, color_id);
-    if loaded_mask == 0 {
+    if loaded_mask.is_empty() {
         return None;
     }
 
     if loaded_mask.count_ones() == 1 {
-        return Some(loaded_mask.trailing_zeros() as u8);
+        return loaded_mask.first_set();
     }
 
     let modded_mask = active_modded_slots_mask(spec.kind, loaded_mask);
     match modded_mask.count_ones() {
         0 => None,
-        1 => Some(modded_mask.trailing_zeros() as u8),
+        1 => modded_mask.first_set(),
         _ => Some(pick_ditto_slot_cached(
             spec,
             loaded_mask,
@@ -1453,7 +1647,7 @@ pub fn main() {
 
 #[cfg(feature = "fighter-diag")]
 pub mod diag {
-    use crate::fighters::{format_mask, FIGHTERS};
+    use crate::fighters::{format_mask, SlotMask, FIGHTERS};
     use crate::{color_work_id, detect_fighter_slots};
 
     use smash::app::FighterManager;
@@ -1476,17 +1670,17 @@ pub mod diag {
         std::thread::sleep(Duration::from_secs(5));
         oi_log!("DIAG: diagnostic thread started (1s polling)");
 
-        let mut last_masks: Vec<u32> = vec![0; FIGHTERS.len()];
+        let mut last_masks: Vec<SlotMask> = vec![SlotMask::EMPTY; FIGHTERS.len()];
 
         loop {
             std::thread::sleep(Duration::from_millis(POLL_MS));
 
             let Some(fm) = FighterManager::instance() else {
-                last_masks.fill(0);
+                last_masks.fill(SlotMask::EMPTY);
                 continue;
             };
             if fm.entry_count() == 0 || !fm.is_ready_go() {
-                last_masks.fill(0);
+                last_masks.fill(SlotMask::EMPTY);
                 continue;
             }
 
