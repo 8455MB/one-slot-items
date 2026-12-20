@@ -1,9 +1,8 @@
 ## ONE-SLOT-ITEMS + RANDOM
 
-[![SSBU](https://img.shields.io/badge/SSBU-13.0.5-blue)](https://github.com/8455MB/one-slot-items)
-[![ARCropolis](https://img.shields.io/badge/Requires-ARCropolis-orange)](https://github.com/Raytwo/ARCropolis)
-[![Release](https://img.shields.io/badge/Release-v4.0.0-brightgreen)](https://github.com/8455MB/one-slot-items/releases)
-[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-Support-yellow?logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/8455mb)
+[![Release](https://img.shields.io/github/v/release/8455MB/one-slot-items?style=for-the-badge)](https://github.com/8455MB/one-slot-items/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/8455MB/one-slot-items/total?style=for-the-badge)](https://github.com/8455MB/one-slot-items/releases)
+[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-FFDD00?style=for-the-badge&logo=buy-me-a-coffee&logoColor=000000)](https://www.buymeacoffee.com/8455mb)
 
 A Skyline plugin for **Super Smash Bros. Ultimate (v13.0.5)** using **ARCropolis** that enables **one-slot fighter items** across costume slots **`c00`–`c255`** and **per-match randomized global items** (such as `pokeball`, `masterball`, and other neutral items).
 
