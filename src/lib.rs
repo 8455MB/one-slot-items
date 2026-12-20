@@ -463,7 +463,7 @@ mod fighters {
 }
 
 // ============================================================================
-// Ditto match state & cache (coherent per match)
+// Ditto & global item random match state (coherent per match)
 // ============================================================================
 
 mod ditto {
@@ -476,7 +476,7 @@ mod ditto {
     #[cfg(feature = "debug-log")]
     use super::fighters::format_mask;
 
-    const DITTO_PRELOAD_CACHE_MS: u128 = 4_000;
+    const PRELOAD_CACHE_MS: u128 = 4_000;
 
     struct DittoMatchCache {
         slots_mask: SlotMask,
@@ -485,12 +485,20 @@ mod ditto {
         saw_in_match: bool,
     }
 
-    struct DittoState {
-        rng_state: u64,
-        per_fighter: HashMap<i32, DittoMatchCache>,
+    struct GlobalMatchCache {
+        candidates_hash: u64,
+        chosen: (u8, u16),
+        rolled_at_ms: u128,
+        saw_in_match: bool,
     }
 
-    impl DittoState {
+    struct RandomState {
+        rng_state: u64,
+        per_fighter: HashMap<i32, DittoMatchCache>,
+        per_global: HashMap<u32, GlobalMatchCache>,
+    }
+
+    impl RandomState {
         fn next_random(&mut self) -> u64 {
             if self.rng_state == 0 {
                 let nanos = SystemTime::now()
@@ -514,13 +522,23 @@ mod ditto {
         }
     }
 
-    static DITTO_STATE: Mutex<Option<DittoState>> = Mutex::new(None);
+    static RANDOM_STATE: Mutex<Option<RandomState>> = Mutex::new(None);
 
     fn now_millis() -> u128 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis())
             .unwrap_or(0)
+    }
+
+    fn hash_candidates(candidates: &[(u8, u16)]) -> u64 {
+        let mut h: u64 = 0xCBF2_9CE4_8422_2325;
+        for &(costume, mod_id) in candidates {
+            let v = ((costume as u64) << 16) | (mod_id as u64);
+            h ^= v;
+            h = h.wrapping_mul(0x0100_0000_01B3);
+        }
+        h
     }
 
     pub(crate) fn pick_ditto_slot_cached(
@@ -530,19 +548,20 @@ mod ditto {
         in_match: bool,
     ) -> u8 {
         let now_ms = now_millis();
-        let Ok(mut guard) = DITTO_STATE.lock() else {
+        let Ok(mut guard) = RANDOM_STATE.lock() else {
             return modded_mask.first_set().unwrap_or(0);
         };
-        let state = guard.get_or_insert_with(|| DittoState {
+        let state = guard.get_or_insert_with(|| RandomState {
             rng_state: 0,
             per_fighter: HashMap::new(),
+            per_global: HashMap::new(),
         });
 
         if let Some(entry) = state.per_fighter.get_mut(&spec.kind) {
             let same_slots = entry.slots_mask == loaded_mask;
             let still_valid = modded_mask.contains(entry.chosen_costume);
             let within_preload = !entry.saw_in_match
-                && now_ms.saturating_sub(entry.rolled_at_ms) < DITTO_PRELOAD_CACHE_MS;
+                && now_ms.saturating_sub(entry.rolled_at_ms) < PRELOAD_CACHE_MS;
 
             if same_slots && still_valid && (in_match || within_preload) {
                 if in_match {
@@ -576,6 +595,61 @@ mod ditto {
 
         winner
     }
+
+    pub(crate) fn pick_global_variant_cached(
+        global_id: u32,
+        candidates: &[(u8, u16)],
+        in_match: bool,
+        _key_label: &str,
+    ) -> (u8, u16) {
+        let now_ms = now_millis();
+        let c_hash = hash_candidates(candidates);
+        let Ok(mut guard) = RANDOM_STATE.lock() else {
+            return candidates[0];
+        };
+        let state = guard.get_or_insert_with(|| RandomState {
+            rng_state: 0,
+            per_fighter: HashMap::new(),
+            per_global: HashMap::new(),
+        });
+
+        if let Some(entry) = state.per_global.get_mut(&global_id) {
+            let same_set = entry.candidates_hash == c_hash;
+            let still_valid = candidates.contains(&entry.chosen);
+            let within_preload = !entry.saw_in_match
+                && now_ms.saturating_sub(entry.rolled_at_ms) < PRELOAD_CACHE_MS;
+
+            if same_set && still_valid && (in_match || within_preload) {
+                if in_match {
+                    entry.saw_in_match = true;
+                }
+                return entry.chosen;
+            }
+        }
+
+        let idx = (state.next_random() % candidates.len() as u64) as usize;
+        let winner = candidates[idx];
+
+        state.per_global.insert(
+            global_id,
+            GlobalMatchCache {
+                candidates_hash: c_hash,
+                chosen: winner,
+                rolled_at_ms: now_ms,
+                saw_in_match: in_match,
+            },
+        );
+
+        oi_log!(
+            "GLOBAL RANDOM [{}]: {} active variants -> WINNER: c{:02} (mod #{})",
+            _key_label,
+            candidates.len(),
+            winner.0,
+            winner.1
+        );
+
+        winner
+    }
 }
 
 // ============================================================================
@@ -594,14 +668,52 @@ mod config {
 
     use super::fighters::{fighter_for_item_key, find_fighter_by_name, FighterSpec};
     use super::{
-        variant_table_mut, HashEntry, ItemVariant, ARCROPOLIS_ROOT, CONFIG_PATH, MODS_ROOT,
+        variant_table_mut, HashEntry, ItemOwner, ItemVariant, ARCROPOLIS_ROOT, CONFIG_PATH,
+        MODS_ROOT,
     };
+
+    pub(crate) struct InitIds {
+        global_map: HashMap<String, u32>,
+        pub global_keys: Vec<String>,
+        mod_map: HashMap<String, u16>,
+    }
+
+    impl InitIds {
+        pub fn new() -> Self {
+            Self {
+                global_map: HashMap::new(),
+                global_keys: Vec::new(),
+                mod_map: HashMap::new(),
+            }
+        }
+
+        pub fn intern_global(&mut self, key: &str) -> u32 {
+            let norm = key.trim().to_ascii_lowercase();
+            if let Some(&id) = self.global_map.get(&norm) {
+                return id;
+            }
+            let id = self.global_keys.len() as u32;
+            self.global_keys.push(norm.clone());
+            self.global_map.insert(norm, id);
+            id
+        }
+
+        pub fn intern_mod(&mut self, mod_name: &str) -> u16 {
+            if let Some(&id) = self.mod_map.get(mod_name) {
+                return id;
+            }
+            let id = self.mod_map.len().min(u16::MAX as usize) as u16;
+            self.mod_map.insert(mod_name.to_string(), id);
+            id
+        }
+    }
 
     pub(crate) struct ConfigEntry {
         pub key: String,
         pub mod_name: String,
+        pub mod_id: u16,
         pub costume: u8,
-        pub fighter: FighterSpec,
+        pub owner: ItemOwner,
         pub skin_mod: Option<String>,
     }
 
@@ -775,7 +887,12 @@ mod config {
         Some(val)
     }
 
-    pub(crate) fn load_config() -> Vec<ConfigEntry> {
+    fn is_global_owner_token(txt: &str) -> bool {
+        let s = txt.trim();
+        s == "*" || s.eq_ignore_ascii_case("global")
+    }
+
+    pub(crate) fn load_config(ids: &mut InitIds) -> Vec<ConfigEntry> {
         let content = match fs::read_to_string(CONFIG_PATH) {
             Ok(c) => c,
             Err(e) => {
@@ -797,7 +914,7 @@ mod config {
             let parts: Vec<&str> = line.split(',').map(|p| p.trim()).collect();
             if !(3..=5).contains(&parts.len()) {
                 oi_log!(
-                    "CONFIG WARN: line {} rejected (format: item_key,item_mod,slot[,fighter[,skin_mod]])",
+                    "CONFIG WARN: line {} rejected (format: item_key,item_mod,slot[,fighter|*,[skin_mod]])",
                     lineno + 1
                 );
                 continue;
@@ -808,24 +925,28 @@ mod config {
                 continue;
             }
 
-            let fighter = if parts.len() >= 4 && !parts[3].is_empty() {
-                match find_fighter_by_name(parts[3]) {
-                    Some(f) => f,
-                    None => {
-                        oi_log!(
-                            "CONFIG WARN: line {} rejected (unknown fighter '{}')",
-                            lineno + 1,
-                            parts[3]
-                        );
-                        continue;
+            let owner = if parts.len() >= 4 && !parts[3].is_empty() {
+                if is_global_owner_token(parts[3]) {
+                    ItemOwner::Global(ids.intern_global(key))
+                } else {
+                    match find_fighter_by_name(parts[3]) {
+                        Some(f) => ItemOwner::Fighter(f),
+                        None => {
+                            oi_log!(
+                                "CONFIG WARN: line {} rejected (unknown fighter '{}'; use '*' for global random items)",
+                                lineno + 1,
+                                parts[3]
+                            );
+                            continue;
+                        }
                     }
                 }
             } else {
                 match fighter_for_item_key(key) {
-                    Some(f) => f,
+                    Some(f) => ItemOwner::Fighter(f),
                     None => {
                         oi_log!(
-                            "CONFIG WARN: line {} rejected (item '{}' needs explicit 4th fighter field)",
+                            "CONFIG WARN: line {} rejected (item '{}' needs explicit 4th fighter field or '*' for global random)",
                             lineno + 1,
                             key
                         );
@@ -841,13 +962,17 @@ mod config {
                 .map(|s| s.strip_prefix(MODS_ROOT).unwrap_or(s).to_string());
 
             match parse_slot(slot_txt) {
-                Some(costume) => out.push(ConfigEntry {
-                    key: key.to_string(),
-                    mod_name: mod_name.to_string(),
-                    costume,
-                    fighter,
-                    skin_mod,
-                }),
+                Some(costume) => {
+                    let mod_id = ids.intern_mod(mod_name);
+                    out.push(ConfigEntry {
+                        key: key.to_string(),
+                        mod_name: mod_name.to_string(),
+                        mod_id,
+                        costume,
+                        owner,
+                        skin_mod,
+                    });
+                }
                 None => oi_log!(
                     "CONFIG WARN: line {} rejected (invalid slot '{}')",
                     lineno + 1,
@@ -880,7 +1005,7 @@ mod config {
         found
     }
 
-    pub(crate) fn discover_enabled_mods(entries: &mut Vec<ConfigEntry>) {
+    pub(crate) fn discover_enabled_mods(entries: &mut Vec<ConfigEntry>, ids: &mut InitIds) {
         let ver = get_api_version();
         let can_check_enabled = ver.major > 1 || (ver.major == 1 && ver.minor >= 8);
         if !can_check_enabled {
@@ -906,7 +1031,7 @@ mod config {
 
         let mut seen: HashSet<(String, String, u8)> = entries
             .iter()
-            .map(|e| (e.key.clone(), e.mod_name.clone(), e.costume))
+            .map(|e| (e.key.to_ascii_lowercase(), e.mod_name.clone(), e.costume))
             .collect();
 
         for dir_entry in mod_dirs.flatten() {
@@ -935,9 +1060,6 @@ mod config {
                     continue;
                 }
                 let key = key_entry.file_name().to_string_lossy().to_string();
-                let Some(fighter) = fighter_for_item_key(&key).or(inferred_fighter) else {
-                    continue;
-                };
 
                 let mut discovered_slots = HashSet::new();
                 for f in WalkDir::new(&key_path).into_iter().flatten() {
@@ -957,20 +1079,37 @@ mod config {
                     }
                 }
 
+                if discovered_slots.is_empty() {
+                    continue;
+                }
+
+                let owner = if let Some(f) = fighter_for_item_key(&key).or(inferred_fighter) {
+                    ItemOwner::Fighter(f)
+                } else {
+                    ItemOwner::Global(ids.intern_global(&key))
+                };
+                let mod_id = ids.intern_mod(&mod_name);
+
                 for costume in discovered_slots {
-                    if seen.insert((key.clone(), mod_name.clone(), costume)) {
+                    if seen.insert((key.to_ascii_lowercase(), mod_name.clone(), costume)) {
+                        #[cfg(feature = "debug-log")]
+                        let owner_label = match owner {
+                            ItemOwner::Fighter(f) => f.codename.to_string(),
+                            ItemOwner::Global(gid) => format!("global#{}", gid),
+                        };
                         oi_log!(
-                            "AUTO-DISCOVER: item='{}' mod='{}' slot=c{:02} fighter={}",
+                            "AUTO-DISCOVER: item='{}' mod='{}' slot=c{:02} owner={}",
                             key,
                             mod_name,
                             costume,
-                            fighter.codename
+                            owner_label
                         );
                         entries.push(ConfigEntry {
                             key: key.clone(),
                             mod_name: mod_name.clone(),
+                            mod_id,
                             costume,
-                            fighter,
+                            owner,
                             skin_mod: None,
                         });
                     }
@@ -1046,7 +1185,7 @@ mod config {
             let hash_entry = table.entry(hash).or_insert_with(|| HashEntry {
                 h40,
                 max_len: 0,
-                fighter: cfg.fighter,
+                owner: cfg.owner,
                 variants: Vec::new(),
                 #[cfg(feature = "debug-log")]
                 c00_path: c00_path.clone(),
@@ -1056,16 +1195,24 @@ mod config {
                 hash_entry.max_len = declared_len;
             }
 
-            if hash_entry
-                .variants
-                .iter()
-                .any(|v| v.costume == cfg.costume && v.skin_mod == cfg.skin_mod)
-            {
+            let is_dup = match hash_entry.owner {
+                ItemOwner::Fighter(_) => hash_entry
+                    .variants
+                    .iter()
+                    .any(|v| v.costume == cfg.costume && v.skin_mod == cfg.skin_mod),
+                ItemOwner::Global(_) => hash_entry.variants.iter().any(|v| {
+                    v.costume == cfg.costume
+                        && v.mod_id == cfg.mod_id
+                        && v.skin_mod == cfg.skin_mod
+                }),
+            };
+            if is_dup {
                 continue;
             }
 
             hash_entry.variants.push(ItemVariant {
                 costume: cfg.costume,
+                mod_id: cfg.mod_id,
                 skin_mod: cfg.skin_mod.clone(),
                 path: entry.path().to_path_buf(),
                 #[cfg(feature = "debug-log")]
@@ -1076,12 +1223,18 @@ mod config {
                 found += 1;
             }
 
+            #[cfg(feature = "debug-log")]
+            let owner_label = match cfg.owner {
+                ItemOwner::Fighter(f) => f.codename.to_string(),
+                ItemOwner::Global(gid) => format!("global#{}", gid),
+            };
             oi_log!(
-                "VARIANT '{}' '{:#x}' ('{}') c{:02} skin='{}' -> {} ({} bytes)",
-                cfg.fighter.codename,
+                "VARIANT '{}' '{:#x}' ('{}') c{:02} (mod #{}) skin='{}' -> {} ({} bytes)",
+                owner_label,
                 hash,
                 c00_path,
                 cfg.costume,
+                cfg.mod_id,
                 cfg.skin_mod.as_deref().unwrap_or("*"),
                 entry.path().display(),
                 declared_len
@@ -1101,11 +1254,11 @@ mod config {
 }
 
 // ============================================================================
-// Core runtime callback & slot resolution
+// Core runtime callback & slot/variant resolution
 // ============================================================================
 
-use config::{collect_entry, discover_enabled_mods, is_skin_mod_enabled, load_config};
-use ditto::pick_ditto_slot_cached;
+use config::{collect_entry, discover_enabled_mods, is_skin_mod_enabled, load_config, InitIds};
+use ditto::{pick_ditto_slot_cached, pick_global_variant_cached};
 use fighters::{
     build_probe_hashes, ExtraSlotProbe, FighterSpec, ProbeHashes, SlotMask, MAX_FIGHTER_KINDS,
 };
@@ -1124,8 +1277,15 @@ extern "C" {
     fn utility_get_kind(module_accessor: *const BattleObjectModuleAccessor) -> i32;
 }
 
+#[derive(Copy, Clone, Eq, PartialEq)]
+pub(crate) enum ItemOwner {
+    Fighter(FighterSpec),
+    Global(u32),
+}
+
 pub(crate) struct ItemVariant {
     pub costume: u8,
+    pub mod_id: u16,
     pub skin_mod: Option<String>,
     pub path: PathBuf,
     #[cfg(feature = "debug-log")]
@@ -1135,14 +1295,27 @@ pub(crate) struct ItemVariant {
 pub(crate) struct HashEntry {
     pub h40: Hash40,
     pub max_len: usize,
-    pub fighter: FighterSpec,
+    pub owner: ItemOwner,
     pub variants: Vec<ItemVariant>,
     #[cfg(feature = "debug-log")]
     pub c00_path: String,
 }
 
+struct GlobalVariantInfo {
+    costume: u8,
+    mod_id: u16,
+    skin_mod: Option<String>,
+}
+
+struct GlobalItemInfo {
+    #[cfg(feature = "debug-log")]
+    key: String,
+    variants: Vec<GlobalVariantInfo>,
+}
+
 static mut VARIANT_TABLE: Option<HashMap<u64, HashEntry>> = None;
 static mut PROBE_TABLE: Option<Vec<Option<ProbeHashes>>> = None;
+static mut GLOBAL_TABLE: Option<Vec<GlobalItemInfo>> = None;
 
 pub(crate) fn variant_table_mut() -> &'static mut HashMap<u64, HashEntry> {
     unsafe {
@@ -1158,6 +1331,10 @@ pub(crate) fn variant_table() -> Option<&'static HashMap<u64, HashEntry>> {
     unsafe { (*(&raw const VARIANT_TABLE)).as_ref() }
 }
 
+fn global_table() -> Option<&'static Vec<GlobalItemInfo>> {
+    unsafe { (*(&raw const GLOBAL_TABLE)).as_ref() }
+}
+
 fn init_probe_table() {
     let mut table: Vec<Option<ProbeHashes>> = Vec::with_capacity(MAX_FIGHTER_KINDS);
     for _ in 0..MAX_FIGHTER_KINDS {
@@ -1167,12 +1344,15 @@ fn init_probe_table() {
     let mut fighter_map: HashMap<i32, (FighterSpec, SlotMask)> = HashMap::new();
     if let Some(variants) = variant_table() {
         for entry in variants.values() {
-            if entry.fighter.kind < 0 || (entry.fighter.kind as usize) >= MAX_FIGHTER_KINDS {
+            let ItemOwner::Fighter(spec) = entry.owner else {
+                continue;
+            };
+            if spec.kind < 0 || (spec.kind as usize) >= MAX_FIGHTER_KINDS {
                 continue;
             }
             let (_, extra_mask) = fighter_map
-                .entry(entry.fighter.kind)
-                .or_insert((entry.fighter, SlotMask::EMPTY));
+                .entry(spec.kind)
+                .or_insert((spec, SlotMask::EMPTY));
             for v in &entry.variants {
                 if v.costume >= 8 {
                     extra_mask.set(v.costume);
@@ -1188,6 +1368,48 @@ fn init_probe_table() {
 
     unsafe {
         PROBE_TABLE = Some(table);
+    }
+}
+
+fn init_global_table(_ids: &InitIds) {
+    let mut globals: Vec<GlobalItemInfo> = _ids
+        .global_keys
+        .iter()
+        .map(|_k| GlobalItemInfo {
+            #[cfg(feature = "debug-log")]
+            key: _k.clone(),
+            variants: Vec::new(),
+        })
+        .collect();
+
+    if let Some(table) = variant_table() {
+        for entry in table.values() {
+            let ItemOwner::Global(gid) = entry.owner else {
+                continue;
+            };
+            let Some(info) = globals.get_mut(gid as usize) else {
+                continue;
+            };
+            for v in &entry.variants {
+                if !info.variants.iter().any(|g| {
+                    g.costume == v.costume && g.mod_id == v.mod_id && g.skin_mod == v.skin_mod
+                }) {
+                    info.variants.push(GlobalVariantInfo {
+                        costume: v.costume,
+                        mod_id: v.mod_id,
+                        skin_mod: v.skin_mod.clone(),
+                    });
+                }
+            }
+        }
+    }
+
+    for info in &mut globals {
+        info.variants.sort_by_key(|v| (v.costume, v.mod_id));
+    }
+
+    unsafe {
+        GLOBAL_TABLE = Some(globals);
     }
 }
 
@@ -1222,6 +1444,12 @@ fn color_work_id() -> WorkId {
         | ((WorkKind::Instance as u32) << 0x18)
         | (0x42 & 0x00FF_FFFF);
     WorkId::try_from(raw_color_id).expect("Invalid COLOR WorkId")
+}
+
+fn is_currently_in_match() -> bool {
+    FighterManager::instance()
+        .map(|fm| fm.entry_count() > 0 && fm.is_ready_go())
+        .unwrap_or(false)
 }
 
 fn probe_mask<F>(
@@ -1410,7 +1638,7 @@ fn active_modded_slots_mask(kind: i32, candidate_mask: SlotMask) -> SlotMask {
     let mut out_mask = SlotMask::EMPTY;
     for slot in candidate_mask.iter() {
         let has_active = table.values().any(|entry| {
-            entry.fighter.kind == kind
+            matches!(entry.owner, ItemOwner::Fighter(f) if f.kind == kind)
                 && entry.variants.iter().any(|v| {
                     v.costume == slot
                         && match v.skin_mod.as_deref() {
@@ -1449,6 +1677,44 @@ fn resolve_item_costume(spec: FighterSpec, color_id: WorkId) -> Option<u8> {
     }
 }
 
+fn resolve_global_variant(global_id: u32) -> Option<(u8, u16)> {
+    let info = global_table()?.get(global_id as usize)?;
+    if info.variants.is_empty() {
+        return None;
+    }
+    if info.variants.len() == 1 && info.variants[0].skin_mod.is_none() {
+        return Some((info.variants[0].costume, info.variants[0].mod_id));
+    }
+
+    let mut active: Vec<(u8, u16)> = Vec::with_capacity(info.variants.len());
+    for v in &info.variants {
+        let enabled = match v.skin_mod.as_deref() {
+            Some(skin) => is_skin_mod_enabled(skin),
+            None => true,
+        };
+        if enabled && !active.contains(&(v.costume, v.mod_id)) {
+            active.push((v.costume, v.mod_id));
+        }
+    }
+
+    match active.len() {
+        0 => None,
+        1 => Some(active[0]),
+        _ => {
+            #[cfg(feature = "debug-log")]
+            let label = info.key.as_str();
+            #[cfg(not(feature = "debug-log"))]
+            let label = "";
+            Some(pick_global_variant_cached(
+                global_id,
+                &active,
+                is_currently_in_match(),
+                label,
+            ))
+        }
+    }
+}
+
 fn select_variant_for_costume<'a>(
     variants: &'a [ItemVariant],
     costume: u8,
@@ -1473,6 +1739,21 @@ fn select_variant_for_costume<'a>(
     generic_fallback
 }
 
+fn select_global_variant_for_hash<'a>(
+    variants: &'a [ItemVariant],
+    costume: u8,
+    mod_id: u16,
+) -> Option<&'a ItemVariant> {
+    variants.iter().find(|v| {
+        v.costume == costume
+            && v.mod_id == mod_id
+            && match v.skin_mod.as_deref() {
+                Some(skin) => is_skin_mod_enabled(skin),
+                None => true,
+            }
+    })
+}
+
 extern "C" fn item_file_callback(
     hash: u64,
     out_buf: *mut u8,
@@ -1488,28 +1769,61 @@ extern "C" fn item_file_callback(
         return false;
     };
 
-    let color_id = color_work_id();
-    let Some(costume) = resolve_item_costume(entry.fighter, color_id) else {
-        oi_log!(
-            "CALLBACK #{}: hash {:#x} [{}] unresolved owner -> vanilla",
-            seq,
-            hash,
-            entry.fighter.codename
-        );
-        *out_written = 0;
-        return false;
-    };
-
-    let Some(chosen) = select_variant_for_costume(&entry.variants, costume) else {
-        oi_log!(
-            "CALLBACK #{}: hash {:#x} [{} c{:02}] no active variant -> vanilla",
-            seq,
-            hash,
-            entry.fighter.codename,
-            costume
-        );
-        *out_written = 0;
-        return false;
+    let chosen = match entry.owner {
+        ItemOwner::Fighter(spec) => {
+            let color_id = color_work_id();
+            let Some(costume) = resolve_item_costume(spec, color_id) else {
+                oi_log!(
+                    "CALLBACK #{}: hash {:#x} [{}] unresolved owner -> vanilla",
+                    seq,
+                    hash,
+                    spec.codename
+                );
+                *out_written = 0;
+                return false;
+            };
+            match select_variant_for_costume(&entry.variants, costume) {
+                Some(v) => v,
+                None => {
+                    oi_log!(
+                        "CALLBACK #{}: hash {:#x} [{} c{:02}] no active variant -> vanilla",
+                        seq,
+                        hash,
+                        spec.codename,
+                        costume
+                    );
+                    *out_written = 0;
+                    return false;
+                }
+            }
+        }
+        ItemOwner::Global(global_id) => {
+            let Some((costume, mod_id)) = resolve_global_variant(global_id) else {
+                oi_log!(
+                    "CALLBACK #{}: hash {:#x} [global#{}] no active variant -> vanilla",
+                    seq,
+                    hash,
+                    global_id
+                );
+                *out_written = 0;
+                return false;
+            };
+            match select_global_variant_for_hash(&entry.variants, costume, mod_id) {
+                Some(v) => v,
+                None => {
+                    oi_log!(
+                        "CALLBACK #{}: hash {:#x} [global#{} c{:02} mod#{}] file not overridden -> vanilla",
+                        seq,
+                        hash,
+                        global_id,
+                        costume,
+                        mod_id
+                    );
+                    *out_written = 0;
+                    return false;
+                }
+            }
+        }
     };
 
     let mut file = match fs::File::open(&chosen.path) {
@@ -1567,12 +1881,17 @@ extern "C" fn item_file_callback(
     }
 
     *out_written = file_len;
+    #[cfg(feature = "debug-log")]
+    let owner_label = match entry.owner {
+        ItemOwner::Fighter(f) => f.codename.to_string(),
+        ItemOwner::Global(gid) => format!("global#{}", gid),
+    };
     oi_log!(
         "CALLBACK #{}: hash {:#x} [{} c{:02} | skin={} | {}] -> {} ({} bytes)",
         seq,
         hash,
-        entry.fighter.codename,
-        costume,
+        owner_label,
+        chosen.costume,
         chosen.skin_mod.as_deref().unwrap_or("*"),
         chosen.mod_name,
         chosen.path.display(),
@@ -1584,8 +1903,9 @@ extern "C" fn item_file_callback(
 fn init_one_slot_items() {
     oi_log!("==================== ONE-SLOT-ITEMS START ====================");
 
-    let mut entries = load_config();
-    discover_enabled_mods(&mut entries);
+    let mut ids = InitIds::new();
+    let mut entries = load_config(&mut ids);
+    discover_enabled_mods(&mut entries, &mut ids);
 
     if entries.is_empty() {
         oi_log!("INIT: no entries configured or auto-discovered");
@@ -1596,6 +1916,7 @@ fn init_one_slot_items() {
     }
 
     init_probe_table();
+    init_global_table(&ids);
 
     #[cfg(feature = "debug-log")]
     let mut registered = 0usize;
@@ -1610,17 +1931,31 @@ fn init_one_slot_items() {
             #[cfg(feature = "debug-log")]
             {
                 registered += 1;
+                let owner_label = match entry.owner {
+                    ItemOwner::Fighter(f) => f.codename.to_string(),
+                    ItemOwner::Global(gid) => {
+                        let name = global_table()
+                            .and_then(|g| g.get(gid as usize))
+                            .map(|i| i.key.as_str())
+                            .unwrap_or("?");
+                        format!("global:{}", name)
+                    }
+                };
                 let slots: Vec<String> = entry
                     .variants
                     .iter()
-                    .map(|v| match v.skin_mod.as_deref() {
-                        Some(skin) => format!("c{:02}({})", v.costume, skin),
-                        None => format!("c{:02}", v.costume),
+                    .map(|v| match (entry.owner, v.skin_mod.as_deref()) {
+                        (ItemOwner::Global(_), Some(skin)) => {
+                            format!("c{:02}#{}({})", v.costume, v.mod_id, skin)
+                        }
+                        (ItemOwner::Global(_), None) => format!("c{:02}#{}", v.costume, v.mod_id),
+                        (_, Some(skin)) => format!("c{:02}({})", v.costume, skin),
+                        (_, None) => format!("c{:02}", v.costume),
                     })
                     .collect();
                 oi_log!(
                     "REGISTERED '{}' '{:#x}' ('{}') variants=[{}] max_len={} bytes",
-                    entry.fighter.codename,
+                    owner_label,
                     _hash,
                     entry.c00_path,
                     slots.join(","),
